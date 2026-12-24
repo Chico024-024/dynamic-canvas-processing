@@ -310,7 +310,9 @@ def test_rate_returns_to_unity_outside_window():
 
     win_s = int(round(4.0 * sr))
     win_e = int(round(8.0 * sr))
-    tail_expected = track_b.mix.samples[:, win_s:]
+    avg_rate = 0.5 * (1.03 + 1.0)
+    b_tail_start = int(round(win_s / avg_rate))
+    tail_expected = track_b.mix.samples[:, b_tail_start:]
     tail_actual = out[:, win_e:]
     min_len = min(tail_expected.shape[1], tail_actual.shape[1])
     assert np.max(np.abs(tail_actual[:, :min_len] - tail_expected[:, :min_len])) < 1e-6
@@ -427,10 +429,14 @@ def test_exit_source_position_continuous_with_non_unity_warp():
 
     win_s = int(round(4.0 * sr))
     win_e = int(round(8.0 * sr))
-    # Tail matches untouched source B starting at win_s (cue=0, dur=4.0s).
-    assert np.max(np.abs(out[:, win_e:] - track_b.mix.samples[:, win_s:])) < 1e-6
+    avg_rate = 0.5 * (1.03 + 1.0)
+    b_tail_start = int(round(win_s / avg_rate))
+    tail_expected = track_b.mix.samples[:, b_tail_start:]
+    tail_actual = out[:, win_e:]
+    min_len = min(tail_expected.shape[1], tail_actual.shape[1])
+    assert np.max(np.abs(tail_actual[:, :min_len] - tail_expected[:, :min_len])) < 1e-6
     # Cross-boundary sample step must match the natural source B sample step.
-    natural_step = float(np.max(np.abs(track_b.mix.samples[:, win_s] - track_b.mix.samples[:, win_s - 1])))
+    natural_step = float(np.max(np.abs(track_b.mix.samples[:, b_tail_start] - track_b.mix.samples[:, b_tail_start - 1])))
     actual_step = float(np.max(np.abs(out[:, win_e] - out[:, win_e - 1])))
     assert actual_step <= natural_step + 0.10, (
         f"Exit seam jump: actual={actual_step:.4f} vs natural={natural_step:.4f}"
@@ -471,4 +477,151 @@ def test_stem_mutes_and_gains_fade_in_at_window_entry():
     step_at_entry = float(np.max(np.abs(out[:, win_s] - out[:, win_s - 1])))
     assert step_at_entry < 0.15, (
         f"Stem mute at window entry jumped by {step_at_entry:.4f} (expected smooth entry fade)"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 6. Residual handling, real-planner tempo warp, and pitch shift
+# ---------------------------------------------------------------------------
+
+def test_imperfect_stems_residual_matches_source_steps_at_both_seams():
+    """With imperfect stems (sum(stems) != mix), residual = mix - sum(stems)
+    must be faded across the window so entry and exit seams match the natural
+    source sample steps instead of jumping by the missing stem energy."""
+    sr = 22050
+    track_a = generate_synthetic_track(duration_s=10.0, bpm=120.0, sample_rate=sr, seed=61)
+    track_b = generate_synthetic_track(duration_s=10.0, bpm=120.0, sample_rate=sr, seed=62)
+
+    # Deliberately scale stems down to 0.5x so sum(stems) is only half the mix.
+    # Without residual reconstruction, both entry and exit seams jump sharply.
+    bad_a = StemSet({k: AudioBuffer(v.samples * 0.5, sr) for k, v in track_a.stems.stems.items()}, "imperfect")
+    bad_b = StemSet({k: AudioBuffer(v.samples * 0.5, sr) for k, v in track_b.stems.stems.items()}, "imperfect")
+
+    plan = _make_stem_plan(start_time_s=4.0, duration_s=4.0)
+    res = render_plan(track_a.mix, track_b.mix, plan, stems_a=bad_a, stems_b=bad_b)
+    out = res.audio.samples
+
+    win_s = int(round(4.0 * sr))
+    win_e = int(round(8.0 * sr))
+    nat_in = float(np.max(np.abs(track_a.mix.samples[:, win_s] - track_a.mix.samples[:, win_s - 1])))
+    nat_out = float(np.max(np.abs(track_b.mix.samples[:, win_s] - track_b.mix.samples[:, win_s - 1])))
+    act_in = float(np.max(np.abs(out[:, win_s] - out[:, win_s - 1])))
+    act_out = float(np.max(np.abs(out[:, win_e] - out[:, win_e - 1])))
+
+    # Must match the natural source sample step tightly (no missing-stem step jump)
+    assert act_in <= nat_in + 1e-4, f"Entry seam jump with imperfect stems: actual={act_in:.6f} vs natural={nat_in:.6f}"
+    assert act_out <= nat_out + 1e-4, f"Exit seam jump with imperfect stems: actual={act_out:.6f} vs natural={nat_out:.6f}"
+    # The first sample inside the window must closely reconstruct mix_a[:, win_s]
+    # and the last sample inside the window must closely reconstruct mix_b[:, win_s - 1].
+    err_in = float(np.max(np.abs(out[:, win_s] - track_a.mix.samples[:, win_s])))
+    err_out = float(np.max(np.abs(out[:, win_e - 1] - track_b.mix.samples[:, win_s - 1])))
+    assert err_in < 1e-3, f"Entry seam missing residual: err_in={err_in:.6f}"
+    assert err_out < 1e-3, f"Exit seam missing residual: err_out={err_out:.6f}"
+
+
+def test_real_planner_warps_120_to_126_bpm():
+    """Through the real planner (not hand-written metadata), a 120 BPM / 126 BPM
+    pair must produce a non-unity warp_ratio_b matching tempo_b / tempo_a."""
+    from dcp.transitions.planner import plan_transition
+    from tests.test_composer_and_telemetry import _make_test_analysis
+
+    sr = 22050
+    track_a = generate_synthetic_track(duration_s=24.0, bpm=120.0, sample_rate=sr, seed=71)
+    track_b = generate_synthetic_track(duration_s=24.0, bpm=126.0, sample_rate=sr, seed=72)
+    downbeats_a = tuple(float(i * 2.0) for i in range(12))
+    downbeats_b = tuple(float(i * (4.0 * 60.0 / 126.0)) for i in range(12))
+
+    analysis_a = _make_test_analysis(track_a.mix, tempo_bpm=120.0, downbeats=downbeats_a)
+    analysis_b = _make_test_analysis(track_b.mix, tempo_bpm=126.0, downbeats=downbeats_b)
+
+    plan = plan_transition(
+        track_a.mix,
+        track_b.mix,
+        stems_a=track_a.stems,
+        stems_b=track_b.stems,
+        strategy="studio_remix",
+        analysis_a=analysis_a,
+        analysis_b=analysis_b,
+    )
+    warp = float(plan.metadata.get("warp_ratio_b", 1.0))
+    expected = 126.0 / 120.0  # 1.05
+    assert abs(warp - expected) < 0.01, f"Expected real warp_ratio_b ~= {expected:.3f}, got {warp:.4f}"
+
+
+def test_real_composer_does_not_score_unapplied_pitch_shift():
+    """Composer must not award credit for pitch shifts that the renderer does not apply."""
+    from dcp.transitions.composer import compose_optimal_bridge
+    from dcp.transitions.musical_ir import MetricalHypothesis, PhraseIR, TrackMusicalIR
+
+    # Construct two phrases offset by exactly +2 semitones in chroma and bass root.
+    c_a = np.zeros(12, dtype=np.float64)
+    c_a[0] = 1.0
+    c_b = np.roll(c_a, -2)  # matches A only if shifted by +2 semitones
+
+    hyp_a = MetricalHypothesis(
+        hypothesis_id="h_a",
+        relation_to_base="detected_primary",
+        parent_hypothesis_id=None,
+        bpm=120.0,
+        base_detection_confidence=0.9,
+        metrical_plausibility_weight=1.0,
+        beat_times_s=tuple(i * 0.5 for i in range(64)),
+        downbeat_times_s=tuple(i * 2.0 for i in range(16)),
+        accent_profile_16=tuple([0.5] * 16),
+    )
+    hyp_b = MetricalHypothesis(
+        hypothesis_id="h_b",
+        relation_to_base="detected_primary",
+        parent_hypothesis_id=None,
+        bpm=120.0,
+        base_detection_confidence=0.9,
+        metrical_plausibility_weight=1.0,
+        beat_times_s=tuple(i * 0.5 for i in range(64)),
+        downbeat_times_s=tuple(i * 2.0 for i in range(16)),
+        accent_profile_16=tuple([0.5] * 16),
+    )
+
+    p_a = [
+        PhraseIR(
+            phrase_index=i,
+            bar_start=i * 4,
+            bar_end=(i + 1) * 4,
+            start_time_s=i * 8.0,
+            end_time_s=(i + 1) * 8.0,
+            structural_role="climactic_peak",
+            boundary_salience=0.8,
+            chroma_12d=tuple(c_a),
+            bass_root_pc=0,
+            vocal_activity=0.2,
+            vocal_resolves_at_end=True,
+            low_end_weight=0.8,
+            drum_crest_factor=0.7,
+        )
+        for i in range(4)
+    ]
+    p_b = [
+        PhraseIR(
+            phrase_index=i,
+            bar_start=i * 4,
+            bar_end=(i + 1) * 4,
+            start_time_s=i * 8.0,
+            end_time_s=(i + 1) * 8.0,
+            structural_role="climactic_peak",
+            boundary_salience=0.8,
+            chroma_12d=tuple(c_b),
+            bass_root_pc=10,
+            vocal_activity=0.2,
+            vocal_resolves_at_end=True,
+            low_end_weight=0.8,
+            drum_crest_factor=0.7,
+        )
+        for i in range(4)
+    ]
+    ir_a = TrackMusicalIR("a", 22050, 32.0, 120.0, (hyp_a,), tuple(p_a))
+    ir_b = TrackMusicalIR("b", 22050, 32.0, 120.0, (hyp_b,), tuple(p_b))
+
+    composed = compose_optimal_bridge(ir_a, ir_b)
+    assert composed.pitch_shift_semitones_b == 0, (
+        f"Expected composer pitch_shift_semitones_b == 0 (unapplied shifts disabled), "
+        f"got {composed.pitch_shift_semitones_b}"
     )

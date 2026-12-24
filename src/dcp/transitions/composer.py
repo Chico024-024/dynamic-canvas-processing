@@ -49,7 +49,7 @@ def compose_optimal_bridge(
     ir_a: TrackMusicalIR,
     ir_b: TrackMusicalIR,
     min_feasibility_threshold: float = 0.58,
-    allow_pitch_shift_semitones: int = 2,
+    allow_pitch_shift_semitones: int = 0,
     min_impact_bar_b: int = 0,
 ) -> ComposedBridgePlan:
     """

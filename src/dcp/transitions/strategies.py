@@ -1299,12 +1299,17 @@ class StudioRemixStrategy:
             else:
                 master_bpm = tempo_a * (4.0 / 3.0) if tempo_a < tempo_b else tempo_a * (3.0 / 4.0)
 
-            # Coherent Time Model: No-warp handoff
+            # Coherent Time Model: No-warp handoff for 4:3 metric modulation pivot
             # Song B enters at native tempo post-impact; bridge lead-in runs on master_bpm pivot grid.
             warp_ratio_b = 1.0
         else:
-            master_bpm = (tempo_a + tempo_b) * 0.5
-            warp_ratio_b = 1.0
+            ratio_b_to_a = tempo_b / max(20.0, tempo_a)
+            if 0.92 <= ratio_b_to_a <= 1.085 and abs(ratio_b_to_a - 1.0) > 1e-3:
+                master_bpm = tempo_a
+                warp_ratio_b = float(np.clip(ratio_b_to_a, 0.92, 1.08))
+            else:
+                master_bpm = (tempo_a + tempo_b) * 0.5
+                warp_ratio_b = 1.0
 
         # Fully Autonomous Musical Bar Allocation (Decided by the AI Producer, not a slider)
         if composed_plan is not None:

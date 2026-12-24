@@ -94,15 +94,29 @@ class DCPWebStudioHandler(SimpleHTTPRequestHandler):
 
     def _serve_static(self, path: str) -> None:
         """Serve static files (CSS, JS, SVG, etc.)."""
-        file_path = self.static_dir / path
-        if file_path.exists() and file_path.is_file():
-            mime_type, _ = mimetypes.guess_type(str(file_path))
+        from urllib.parse import unquote
+
+        decoded = unquote(path)
+        if not decoded or decoded.startswith("/") or decoded.startswith("\\"):
+            self._send_json_response({"error": "Forbidden"}, status=403)
+            return
+
+        static_root = self.static_dir.resolve()
+        candidate = (static_root / decoded).resolve()
+        try:
+            candidate.relative_to(static_root)
+        except ValueError:
+            self._send_json_response({"error": "Forbidden"}, status=403)
+            return
+
+        if candidate.exists() and candidate.is_file():
+            mime_type, _ = mimetypes.guess_type(str(candidate))
             if mime_type is None:
                 mime_type = "application/octet-stream"
             self.send_response(200)
             self.send_header("Content-Type", mime_type)
             self.end_headers()
-            with open(file_path, "rb") as f:
+            with open(candidate, "rb") as f:
                 self.wfile.write(f.read())
         else:
             self._send_json_response({"error": "Not found"}, status=404)

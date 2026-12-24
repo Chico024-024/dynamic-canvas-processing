@@ -417,5 +417,44 @@ class TestRunServer:
         assert True
 
 
+def test_static_blocks_path_traversal():
+    """_serve_static must reject absolute paths, '..' traversal, and escapes outside static_dir."""
+    import urllib.error
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        base = Path(tmpdir)
+        static_dir = base / "static"
+        static_dir.mkdir()
+        (static_dir / "ok.txt").write_text("safe")
+        secret = base / "secret.txt"
+        secret.write_text("top-secret")
+
+        server = create_server(host="127.0.0.1", port=0, static_dir=static_dir)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        time.sleep(0.2)
+
+        try:
+            # Legitimate file still works
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/static/ok.txt") as resp:
+                assert resp.read().decode("utf-8") == "safe"
+
+            # Path traversal attempts must return 403 or 404
+            bad_urls = [
+                f"http://127.0.0.1:{port}/static//etc/hostname",
+                f"http://127.0.0.1:{port}/static/{secret}",
+                f"http://127.0.0.1:{port}/static/../secret.txt",
+                f"http://127.0.0.1:{port}/static/%2e%2e/secret.txt",
+            ]
+            for url in bad_urls:
+                with pytest.raises(urllib.error.HTTPError) as exc_info:
+                    urllib.request.urlopen(url)
+                assert exc_info.value.code in (403, 404), f"{url} returned {exc_info.value.code}"
+        finally:
+            server.shutdown()
+            thread.join(timeout=1)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

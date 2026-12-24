@@ -418,27 +418,34 @@ def render_plan(
             audio_to_process = audio.samples[:, cue_start_frames:]
             warp_ratio_b = float(plan.metadata.get("warp_ratio_b", 1.0) or 1.0)
             if enable_tempo_lock and abs(warp_ratio_b - 1.0) > 0.005:
-                # Only stretch inside the transition window so the outgoing tail
-                # remains at native rate = 1.0 and matches the source exactly.
+                # Continuous source-position map: ramp stretch ratio smoothly from
+                # warp_ratio_b down/up to 1.0 over the transition window so output
+                # exits at native rate = 1.0 and exact source position b_src_consumed
+                # with no crossfade-induced beat shortening or double-hit.
                 win_len = min(transition_frames, audio_to_process.shape[1])
+                clamped_warp = float(np.clip(warp_ratio_b, 0.92, 1.08))
+                avg_rate = 0.5 * (clamped_warp + 1.0)
+                b_src_consumed = max(1, min(audio_to_process.shape[1], int(round(win_len / avg_rate))))
+                ratio_traj = np.linspace(clamped_warp, 1.0, 64, dtype=np.float64)
                 stretched_win = time_stretch_phase_vocoder_numpy(
-                    audio_to_process[:, :win_len], warp_ratio_b
+                    audio_to_process[:, :b_src_consumed], ratio_traj
                 )
                 if stretched_win.shape[1] >= win_len:
                     stretched_win = stretched_win[:, :win_len]
                 else:
                     pad_w = win_len - stretched_win.shape[1]
                     stretched_win = np.pad(stretched_win, ((0, 0), (0, pad_w)))
-                # Smoothly ramp back to unstretched tail over the last 10% of the window.
-                ramp_len = min(max(16, win_len // 10), win_len)
-                if ramp_len > 0:
-                    w = 0.5 * (1.0 - np.cos(np.pi * np.arange(ramp_len, dtype=np.float64) / ramp_len))
-                    stretched_win[:, -ramp_len:] = (
-                        stretched_win[:, -ramp_len:] * (1.0 - w)
-                        + audio_to_process[:, win_len - ramp_len : win_len] * w
+                # Short 10ms micro-crossfade resolves STFT phase-vocoder vs raw waveform phase
+                # offset at the exit seam without shortening any beat.
+                micro_len = min(int(round(0.010 * sample_rate)), win_len // 4, b_src_consumed)
+                if micro_len >= 4:
+                    w = 0.5 * (1.0 - np.cos(np.pi * np.arange(micro_len, dtype=np.float64) / max(1, micro_len - 1)))
+                    raw_end = audio_to_process[:, b_src_consumed - micro_len : b_src_consumed]
+                    stretched_win[:, -micro_len:] = (
+                        stretched_win[:, -micro_len:] * (1.0 - w) + raw_end * w
                     )
                 audio_to_process = np.concatenate(
-                    [stretched_win, audio_to_process[:, win_len:]], axis=1
+                    [stretched_win, audio_to_process[:, b_src_consumed:]], axis=1
                 )
 
         offset_frames = int(round(offset_s * sample_rate))
@@ -721,6 +728,48 @@ def render_plan(
     # nulls sample-exactly against the source mixes (even with imperfect stems).
     win_s = max(0, min(total_frames, int(round(plan.start_time_s * sample_rate))))
     win_e = max(win_s, min(total_frames, int(round((plan.start_time_s + plan.duration_s) * sample_rate))))
+    win_len = win_e - win_s
+    warp_ratio_b_meta = float(plan.metadata.get("warp_ratio_b", 1.0) or 1.0)
+    b_src_window_frames = win_len
+    if enable_tempo_lock and abs(warp_ratio_b_meta - 1.0) > 0.005 and win_len > 0:
+        clamped_warp = float(np.clip(warp_ratio_b_meta, 0.92, 1.08))
+        avg_rate = 0.5 * (clamped_warp + 1.0)
+        b_src_window_frames = max(1, int(round(win_len / avg_rate)))
+    b_tail_start = int(round(cue_offset_b_s * sample_rate)) + b_src_window_frames
+    if win_len > 1:
+        res_fade_len = min(int(round(0.25 * sample_rate)), win_len // 2)
+        if res_fade_len >= 2:
+            a_stem_autos = [au for au in plan.automations if au.source == "a" and au.stem != MIX_STEM]
+            if a_stem_autos and all(au.points[0].gain_db >= -3.0 for au in a_stem_autos):
+                a_mix_buf = resolve("a", MIX_STEM)
+                avail_a = min(res_fade_len, max(0, a_mix_buf.frames - win_s))
+                if avail_a > 0:
+                    sum_a = np.zeros((output.shape[0], avail_a), dtype=np.float64)
+                    for au in a_stem_autos:
+                        st = resolve("a", au.stem).samples[:, win_s : win_s + avail_a]
+                        sum_a[:, : st.shape[1]] += st
+                    res_a = a_mix_buf.samples[:, win_s : win_s + avail_a] - sum_a
+                    if float(np.max(np.abs(res_a))) > 1e-9:
+                        w_a = 0.5 * (1.0 + np.cos(np.pi * np.arange(avail_a, dtype=np.float64) / max(1, avail_a - 1)))
+                        output[:, win_s : win_s + avail_a] += res_a * w_a[np.newaxis, :]
+
+            b_stem_autos = [au for au in plan.automations if au.source == "b" and au.stem != MIX_STEM]
+            if b_stem_autos and all(au.points[-1].gain_db >= -3.0 for au in b_stem_autos):
+                b_mix_buf = resolve("b", MIX_STEM)
+                b_win_end_src = b_tail_start
+                b_res_start_src = max(0, b_win_end_src - res_fade_len)
+                avail_b = min(b_win_end_src, b_mix_buf.frames) - b_res_start_src
+                if avail_b > 0:
+                    sum_b = np.zeros((output.shape[0], avail_b), dtype=np.float64)
+                    for au in b_stem_autos:
+                        st = resolve("b", au.stem).samples[:, b_res_start_src : b_res_start_src + avail_b]
+                        sum_b[:, : st.shape[1]] += st
+                    res_b = b_mix_buf.samples[:, b_res_start_src : b_res_start_src + avail_b] - sum_b
+                    if float(np.max(np.abs(res_b))) > 1e-9:
+                        w_b = 0.5 * (1.0 - np.cos(np.pi * np.arange(avail_b, dtype=np.float64) / max(1, avail_b - 1)))
+                        out_start = win_e - avail_b
+                        output[:, out_start:win_e] += res_b * w_b[np.newaxis, :]
+
     if win_s > 0:
         a_mix_buf = resolve("a", MIX_STEM)
         copy_a = min(win_s, a_mix_buf.frames)
@@ -728,7 +777,6 @@ def render_plan(
             output[:, :copy_a] = a_mix_buf.samples[:, :copy_a]
     if win_e < total_frames:
         b_mix_buf = resolve("b", MIX_STEM)
-        b_tail_start = int(round((cue_offset_b_s + plan.duration_s) * sample_rate))
         copy_b = min(total_frames - win_e, max(0, b_mix_buf.frames - b_tail_start))
         if copy_b > 0:
             output[:, win_e : win_e + copy_b] = b_mix_buf.samples[:, b_tail_start : b_tail_start + copy_b]
