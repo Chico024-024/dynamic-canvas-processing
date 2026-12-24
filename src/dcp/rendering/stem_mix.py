@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import numpy as np
+from dataclasses import replace
+from scipy.ndimage import minimum_filter1d, uniform_filter1d
 
 from ..audio_io import match_format
 from ..config import DEFAULT_CONFIG, DCPConfig
@@ -517,19 +519,32 @@ def render_plan(
                 end_s=freeze_eff.end_s,
                 params=p_dict,
             )
-            wet_ghost_tail = apply_effect_spec_to_stem(
-                audio_to_process,
-                wet_freeze_spec,
-                sr=sample_rate,
+            # Feed silence after the window so the reverb can decay naturally.
+            sr_i = sample_rate
+            win_start = max(0, int(round(transition_start_in_audio_s * sr_i)))
+            win_end = min(audio_to_process.shape[1], win_start + int(round(plan.duration_s * sr_i)))
+            tail_len = int(round(2.0 * sr_i))
+            padded = np.concatenate(
+                [audio_to_process[:, :win_end],
+                 np.zeros((audio_to_process.shape[0], tail_len), dtype=audio_to_process.dtype)],
+                axis=1,
+            )
+            p_dict.setdefault("freeze_release_s", plan.duration_s)
+            wet_ghost_tail = np.array(apply_effect_spec_to_stem(
+                padded,
+                replace(wet_freeze_spec, params=p_dict, end_s=None),
+                sr=sr_i,
                 bpm=bpm_val,
                 sidechain_key_audio=key_audio_samples,
                 transition_start_s=transition_start_in_audio_s,
-                transition_duration_s=plan.duration_s,
+                transition_duration_s=plan.duration_s + 2.0,
                 edge_crossfade_ms=edge_xfade_ms,
+            ), dtype=np.float64)
+            wet_ghost_tail[:, :win_start] = 0.0
+            wet_ghost_tail[:, -(tail_len // 2):] *= np.linspace(1.0, 0.0, tail_len // 2)
+            ghost_tails.append(
+                (wet_ghost_tail, offset_frames, max(0, total_frames - offset_frames))
             )
-            if wet_ghost_tail is not None:
-                available = min(audio_to_process.shape[1], total_frames - offset_frames)
-                ghost_tails.append((wet_ghost_tail, offset_frames, available))
             # Exclude the freeze effect from the dry stem so the dry path receives gain automation
             effs_to_run = [e for e in automation.effects if e != freeze_eff]
         elif freeze_eff is not None:
@@ -597,6 +612,10 @@ def render_plan(
         output[
             :, offset_frames : offset_frames + available
         ] += processed[:, :available] * stem_gain_env[np.newaxis, :]
+
+    # Everything added on top of the stems is tracked so it can ring past the window.
+    pre_extras = output.copy()
+    extras = None
 
     # Inject bespoke synthesized transitional elements for Studio Remix (Song C)
     if plan.metadata.get("studio_remix") and not plan.metadata.get("degraded", False):
@@ -707,6 +726,8 @@ def render_plan(
             except Exception:
                 pass
 
+        extras = output - pre_extras
+
         # 6. Apply Master Bus VCA Glue Compressor & Brickwall Limiter ONLY inside the transition window
         if enable_master_glue:
             try:
@@ -725,6 +746,9 @@ def render_plan(
             except Exception:
                 pass
 
+    if extras is None:
+        extras = np.zeros_like(output)
+
     # Post-Glue Ghost Bus: inject wet freeze tails at calibrated ghost_gain so they survive limiting
     if enable_fdn_freeze and ghost_tails:
         ghost_gain = _feat_float("ghost_tail_gain", 0.7)
@@ -733,6 +757,7 @@ def render_plan(
                 tail_avail = min(wet_tail.shape[1], avail)
                 if tail_avail > 0:
                     output[:, offset_f : offset_f + tail_avail] += wet_tail[:, :tail_avail] * ghost_gain
+                    extras[:, offset_f : offset_f + tail_avail] += wet_tail[:, :tail_avail] * ghost_gain
 
     # Seam integrity: copy untouched source A before the transition window and
     # untouched source B after the transition window so audio outside the window
@@ -796,28 +821,30 @@ def render_plan(
         if copy_b > 0:
             output[:, win_e : win_e + copy_b] = b_mix_buf.samples[:, b_tail_start : b_tail_start + copy_b]
 
+    output[:, win_e:] += extras[:, win_e:]
+
     applied_window_gain_db = 0.0
-    # Window-local peak scaling: prevent clipping inside the transition window
-    # without altering untouched source audio outside it.
+    # Look-ahead peak limiter on processed audio only; untouched source is never changed.
+    processed_mask = np.any(extras != 0.0, axis=0)
+    processed_mask[:win_s] = False
+    processed_mask[win_s:win_e] = True
     if cfg.render.prevent_clipping and win_e > win_s:
-        win_slice = output[:, win_s:win_e]
-        win_peak = float(np.max(np.abs(win_slice)))
-        if win_peak > cfg.render.peak_ceiling:
-            win_gain = cfg.render.peak_ceiling / win_peak
-            applied_window_gain_db = float(20.0 * np.log10(win_gain))
-            scaled_win = win_slice * win_gain
-            blended_win = _blend_effect_edges(
-                win_slice, scaled_win, sample_rate,
-                at_start=(win_s > 0), at_end=(win_e < total_frames),
-                crossfade_ms=max(edge_xfade_ms, 10.0),
-            )
-            output[:, win_s:win_e] = np.clip(
-                blended_win, -cfg.render.peak_ceiling, cfg.render.peak_ceiling
-            )
+        ceiling = cfg.render.peak_ceiling
+        level = np.max(np.abs(output), axis=0)
+        required = np.ones_like(level)
+        over = processed_mask & (level > ceiling)
+        if np.any(over):
+            required[over] = ceiling / level[over]
+            span = max(2, int(round(0.05 * sample_rate)))
+            gain = uniform_filter1d(minimum_filter1d(required, 2 * span + 1), span)
+            gain[~processed_mask] = 1.0
+            output *= gain[np.newaxis, :]
+            output[:, processed_mask] = np.clip(output[:, processed_mask], -ceiling, ceiling)
+            applied_window_gain_db = float(20.0 * np.log10(required.min()))
             add_unique_note(
                 notes,
-                f"Window-local gain {applied_window_gain_db:.2f} dB applied inside transition "
-                f"window to prevent clipping (raw peak {win_peak:.4f}).",
+                f"Peak limiter reduced gain by up to {-applied_window_gain_db:.2f} dB "
+                "around transient peaks to prevent clipping.",
             )
 
     add_unique_note(
@@ -831,8 +858,6 @@ def render_plan(
             "Stem-level rendering uses the provided stems; the full mixes are "
             "copied directly outside the transition window.",
         )
-
-    from dataclasses import replace
 
     final_cfg = replace(cfg.render, prevent_clipping=False)
     res = finalize_output(

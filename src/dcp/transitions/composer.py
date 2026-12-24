@@ -73,6 +73,7 @@ def compose_optimal_bridge(
 
     best_plan: ComposedBridgePlan | None = None
     best_score = -1e9
+    best_viable = False
 
     for p_a in cand_a:
         for p_b in cand_b:
@@ -181,9 +182,10 @@ def compose_optimal_bridge(
                             + 0.15 * structural_fit
                         )
 
-                    if score > best_score:
-                        best_score = score
-                        is_ok = (mode != "REJECTED") and (score >= min_feasibility_threshold) and (best_harm >= 0.45)
+                    is_ok = (mode != "REJECTED") and (score >= min_feasibility_threshold) and (best_harm >= 0.45)
+                    # Any viable candidate outranks every unviable one.
+                    if (is_ok, score) > (best_viable, best_score):
+                        best_viable, best_score = is_ok, score
                         rej_reason = None if is_ok else (
                             f"Feasibility score {score:.2f} < {min_feasibility_threshold:.2f} "
                             f"(harmonic={best_harm:.2f}, vocal_clearance={vocal_clearance:.2f})."
