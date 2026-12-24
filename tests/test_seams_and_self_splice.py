@@ -435,3 +435,40 @@ def test_exit_source_position_continuous_with_non_unity_warp():
     assert actual_step <= natural_step + 0.10, (
         f"Exit seam jump: actual={actual_step:.4f} vs natural={natural_step:.4f}"
     )
+
+
+def test_stem_mutes_and_gains_fade_in_at_window_entry():
+    """When Song A's drums/bass/other are muted inside the transition window,
+    the transition from untouched source A (before win_s) into the window must
+    not produce an abrupt jump (step discontinuity)."""
+    sr = 22050
+    track_a = generate_synthetic_track(duration_s=10.0, bpm=120.0, sample_rate=sr, seed=51)
+    track_b = generate_synthetic_track(duration_s=10.0, bpm=120.0, sample_rate=sr, seed=52)
+
+    win_s_sec = 4.0
+    dur_s = 4.0
+    automations = [
+        StemAutomation("a", "vocals", (GainPoint(0.0, 0.0), GainPoint(dur_s, -60.0)), "smoothstep"),
+        StemAutomation("a", "drums", (GainPoint(0.0, -60.0), GainPoint(dur_s, -60.0)), "smoothstep"),
+        StemAutomation("a", "bass", (GainPoint(0.0, -60.0), GainPoint(dur_s, -60.0)), "smoothstep"),
+        StemAutomation("a", "other", (GainPoint(0.0, -60.0), GainPoint(dur_s, -60.0)), "smoothstep"),
+        StemAutomation("b", "vocals", (GainPoint(0.0, -60.0), GainPoint(dur_s, 0.0)), "smoothstep"),
+        StemAutomation("b", "drums", (GainPoint(0.0, -60.0), GainPoint(dur_s, 0.0)), "smoothstep"),
+        StemAutomation("b", "bass", (GainPoint(0.0, -60.0), GainPoint(dur_s, 0.0)), "smoothstep"),
+        StemAutomation("b", "other", (GainPoint(0.0, -60.0), GainPoint(dur_s, 0.0)), "smoothstep"),
+    ]
+    plan = TransitionPlan(
+        strategy="stem_level",
+        requested_strategy="stem_level",
+        start_time_s=win_s_sec,
+        end_time_s=win_s_sec + dur_s,
+        duration_s=dur_s,
+        automations=tuple(automations),
+    )
+    res = render_plan(track_a.mix, track_b.mix, plan, stems_a=track_a.stems, stems_b=track_b.stems)
+    out = res.audio.samples
+    win_s = int(round(win_s_sec * sr))
+    step_at_entry = float(np.max(np.abs(out[:, win_s] - out[:, win_s - 1])))
+    assert step_at_entry < 0.15, (
+        f"Stem mute at window entry jumped by {step_at_entry:.4f} (expected smooth entry fade)"
+    )
