@@ -541,7 +541,7 @@ def render_plan(
                 edge_crossfade_ms=edge_xfade_ms,
             ), dtype=np.float64)
             wet_ghost_tail[:, :win_start] = 0.0
-            wet_ghost_tail[:, -(tail_len // 2):] *= np.linspace(1.0, 0.0, tail_len // 2)
+            wet_ghost_tail[:, -(tail_len // 2):] *= 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, tail_len // 2)))
             ghost_tails.append(
                 (wet_ghost_tail, offset_frames, max(0, total_frames - offset_frames))
             )
@@ -825,9 +825,11 @@ def render_plan(
 
     applied_window_gain_db = 0.0
     # Look-ahead peak limiter on processed audio only; untouched source is never changed.
-    processed_mask = np.any(extras != 0.0, axis=0)
-    processed_mask[:win_s] = False
-    processed_mask[win_s:win_e] = True
+    # One contiguous region: the window plus any tail that rings past it.
+    tail_idx = np.flatnonzero(np.any(extras[:, win_e:] != 0.0, axis=0))
+    region_e = win_e + (int(tail_idx[-1]) + 1 if tail_idx.size else 0)
+    processed_mask = np.zeros(output.shape[1], dtype=bool)
+    processed_mask[win_s:region_e] = True
     if cfg.render.prevent_clipping and win_e > win_s:
         ceiling = cfg.render.peak_ceiling
         level = np.max(np.abs(output), axis=0)
@@ -837,7 +839,13 @@ def render_plan(
             required[over] = ceiling / level[over]
             span = max(2, int(round(0.05 * sample_rate)))
             gain = uniform_filter1d(minimum_filter1d(required, 2 * span + 1), span)
+            # Ease gain reduction to zero at both edges so neither one can step.
             gain[~processed_mask] = 1.0
+            edge = min(int(round(0.005 * sample_rate)), (region_e - win_s) // 2)
+            if edge > 1:
+                ramp = 0.5 * (1.0 - np.cos(np.pi * np.arange(edge) / edge))
+                gain[win_s : win_s + edge] = 1.0 - (1.0 - gain[win_s : win_s + edge]) * ramp
+                gain[region_e - edge : region_e] = 1.0 - (1.0 - gain[region_e - edge : region_e]) * ramp[::-1]
             output *= gain[np.newaxis, :]
             output[:, processed_mask] = np.clip(output[:, processed_mask], -ceiling, ceiling)
             applied_window_gain_db = float(20.0 * np.log10(required.min()))

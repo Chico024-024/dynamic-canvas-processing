@@ -70,3 +70,12 @@ def test_viable_pair_beats_higher_scoring_unviable_one():
     plan = compose_optimal_bridge(ir_a, ir_b, min_feasibility_threshold=0.3,
                                   allow_pitch_shift_semitones=0)
     assert plan.is_viable
+
+
+def test_peak_near_window_start_does_not_step_the_seam():
+    a, b = _tone(330, 0.3), _tone(220, 0.3)
+    spiked = a.copy()
+    spiked[:, int(4.02 * SR)] = 2.5
+    clean, hot = _render(a, b), _render(spiked, b)
+    assert np.abs(hot - clean)[:, 4 * SR:4 * SR + 3].max() < 1e-3
+    assert np.abs(hot).max() <= 0.999 + 1e-9
