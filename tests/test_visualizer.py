@@ -113,9 +113,12 @@ def test_cli_visualize_missing_directory_errors(tmp_path, capsys):
 
 
 def test_cli_separate_missing_demucs_reports_error(tmp_path, capsys, monkeypatch):
+    import dcp.stems as stems_pkg
     import dcp.stems.demucs_adapter as da
 
     monkeypatch.setattr(da, "demucs_available", lambda: False)
+    monkeypatch.setattr(stems_pkg, "demucs_available", lambda: False)
+    monkeypatch.setattr(stems_pkg, "roformer_available", lambda: False)
 
     dummy_wav = tmp_path / "track.wav"
     dummy_wav.write_bytes(b"RIFF dummy")

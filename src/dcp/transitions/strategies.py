@@ -1441,6 +1441,20 @@ class StudioRemixStrategy:
             t_breath=t_breath,
         )
 
+        # Single shared source-position map: hold warp_ratio_b constant while A's
+        # drums and bass are audible, then ramp smoothly back to 1.0 before exit.
+        from .warp_map import PiecewiseWarpMap, compute_drums_bass_silence_time_s
+
+        warp_hold_end_s = compute_drums_bass_silence_time_s(tuple(automations), duration)
+        # Ensure hold covers at least through t_impact so the drop lands locked.
+        warp_hold_end_s = max(warp_hold_end_s, min(duration, t_impact))
+        warp_map = PiecewiseWarpMap(duration, warp_ratio_b, warp_hold_end_s)
+        if not warp_map.is_identity:
+            cue_unclamped = impact_b - float(warp_map.source_time_s(t_impact))
+            cue_offset_b_s = max(0.0, cue_unclamped)
+            if cue_offset_b_s + warp_map.total_source_duration_s() > context.song_b.duration_s:
+                cue_offset_b_s = max(0.0, context.song_b.duration_s - warp_map.total_source_duration_s())
+
         # Add reasoning
         if composed_plan:
             reasoning.append(
@@ -1492,6 +1506,7 @@ class StudioRemixStrategy:
             "effective_bar_s": round(effective_bar_s, 6),
             "loudness_compensation_db": round(loudness_comp_db, 2),
             "warp_ratio_b": round(warp_ratio_b, 6),
+            "warp_hold_end_s": round(warp_map.hold_end_s, 6),
             "bass_root_b": int(bass_root_val),
             "anchor_confidence": round(anchor_conf, 4),
             "phase_locked": bool(phase_locked),

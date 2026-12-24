@@ -328,17 +328,19 @@ def time_stretch_phase_vocoder_numpy(
     stretch_ratio: float | np.ndarray,
     n_fft: int = 2048,
     hop_length: int = 512,
+    source_time_steps_frames: np.ndarray | None = None,
 ) -> np.ndarray:
     """
     Phase-locked STFT phase vocoder supporting constant or time-varying stretch ratios
-    from `compute_safeguarded_bijective_warp()`.
+    from `compute_safeguarded_bijective_warp()`, or explicit STFT source-frame indices
+    via `source_time_steps_frames` (from `PiecewiseWarpMap`).
     """
     stereo, was_mono = _ensure_stereo(audio)
     n_samples = stereo.shape[1]
     if n_samples == 0:
         return audio.copy()
 
-    if np.isscalar(stretch_ratio) and abs(float(stretch_ratio) - 1.0) < 1e-4:
+    if source_time_steps_frames is None and np.isscalar(stretch_ratio) and abs(float(stretch_ratio) - 1.0) < 1e-4:
         return audio.copy()
 
     fft_size = min(n_fft, n_samples)
@@ -364,7 +366,13 @@ def time_stretch_phase_vocoder_numpy(
             out_channels.append(stereo[ch].copy())
             continue
 
-        if np.isscalar(stretch_ratio):
+        if source_time_steps_frames is not None:
+            time_steps = np.clip(
+                np.asarray(source_time_steps_frames, dtype=np.float64),
+                0.0,
+                max(0.0, float(n_frames - 1)),
+            )
+        elif np.isscalar(stretch_ratio):
             rate = float(np.clip(stretch_ratio, 0.92, 1.08))
             time_steps = np.arange(0, n_frames - 1, 1.0 / rate, dtype=np.float64)
         else:

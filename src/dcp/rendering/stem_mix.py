@@ -418,17 +418,28 @@ def render_plan(
             audio_to_process = audio.samples[:, cue_start_frames:]
             warp_ratio_b = float(plan.metadata.get("warp_ratio_b", 1.0) or 1.0)
             if enable_tempo_lock and abs(warp_ratio_b - 1.0) > 0.005:
-                # Continuous source-position map: ramp stretch ratio smoothly from
-                # warp_ratio_b down/up to 1.0 over the transition window so output
-                # exits at native rate = 1.0 and exact source position b_src_consumed
-                # with no crossfade-induced beat shortening or double-hit.
+                from ..transitions.warp_map import PiecewiseWarpMap, compute_drums_bass_silence_time_s
+
+                hold_end_s = plan.metadata.get("warp_hold_end_s")
+                if hold_end_s is None:
+                    hold_end_s = compute_drums_bass_silence_time_s(plan.automations, plan.duration_s)
+                warp_map = PiecewiseWarpMap(plan.duration_s, warp_ratio_b, float(hold_end_s))
+
                 win_len = min(transition_frames, audio_to_process.shape[1])
-                clamped_warp = float(np.clip(warp_ratio_b, 0.92, 1.08))
-                avg_rate = 0.5 * (clamped_warp + 1.0)
-                b_src_consumed = max(1, min(audio_to_process.shape[1], int(round(win_len / avg_rate))))
-                ratio_traj = np.linspace(clamped_warp, 1.0, 64, dtype=np.float64)
+                b_src_consumed = max(1, min(audio_to_process.shape[1], warp_map.source_frames_consumed(sample_rate)))
+                target_fft = 512 if automation.stem == "drums" else 2048
+                fft_size = min(target_fft, b_src_consumed)
+                hop = max(32, fft_size // 4)
+                n_out_frames = max(2, int(np.ceil(win_len / hop)) + 1)
+                t_out_s = np.arange(n_out_frames, dtype=np.float64) * hop / sample_rate
+                src_steps = warp_map.source_time_s(t_out_s) * sample_rate / hop
+
                 stretched_win = time_stretch_phase_vocoder_numpy(
-                    audio_to_process[:, :b_src_consumed], ratio_traj
+                    audio_to_process[:, :b_src_consumed],
+                    warp_map.warp_ratio,
+                    n_fft=fft_size,
+                    hop_length=hop,
+                    source_time_steps_frames=src_steps,
                 )
                 if stretched_win.shape[1] >= win_len:
                     stretched_win = stretched_win[:, :win_len]
@@ -732,9 +743,13 @@ def render_plan(
     warp_ratio_b_meta = float(plan.metadata.get("warp_ratio_b", 1.0) or 1.0)
     b_src_window_frames = win_len
     if enable_tempo_lock and abs(warp_ratio_b_meta - 1.0) > 0.005 and win_len > 0:
-        clamped_warp = float(np.clip(warp_ratio_b_meta, 0.92, 1.08))
-        avg_rate = 0.5 * (clamped_warp + 1.0)
-        b_src_window_frames = max(1, int(round(win_len / avg_rate)))
+        from ..transitions.warp_map import PiecewiseWarpMap, compute_drums_bass_silence_time_s
+
+        hold_end_s = plan.metadata.get("warp_hold_end_s")
+        if hold_end_s is None:
+            hold_end_s = compute_drums_bass_silence_time_s(plan.automations, plan.duration_s)
+        warp_map_tail = PiecewiseWarpMap(plan.duration_s, warp_ratio_b_meta, float(hold_end_s))
+        b_src_window_frames = warp_map_tail.source_frames_consumed(sample_rate)
     b_tail_start = int(round(cue_offset_b_s * sample_rate)) + b_src_window_frames
     if win_len > 1:
         res_fade_len = min(int(round(0.25 * sample_rate)), win_len // 2)

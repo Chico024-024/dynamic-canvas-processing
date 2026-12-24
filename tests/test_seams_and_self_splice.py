@@ -308,10 +308,13 @@ def test_rate_returns_to_unity_outside_window():
     res = render_plan(track_a.mix, track_b.mix, plan, stems_a=track_a.stems, stems_b=track_b.stems)
     out = res.audio.samples
 
+    from dcp.transitions.warp_map import PiecewiseWarpMap, compute_drums_bass_silence_time_s
+
     win_s = int(round(4.0 * sr))
     win_e = int(round(8.0 * sr))
-    avg_rate = 0.5 * (1.03 + 1.0)
-    b_tail_start = int(round(win_s / avg_rate))
+    hold_end = compute_drums_bass_silence_time_s(plan.automations, plan.duration_s)
+    wmap = PiecewiseWarpMap(plan.duration_s, 1.03, hold_end)
+    b_tail_start = wmap.source_frames_consumed(sr)
     tail_expected = track_b.mix.samples[:, b_tail_start:]
     tail_actual = out[:, win_e:]
     min_len = min(tail_expected.shape[1], tail_actual.shape[1])
@@ -427,10 +430,13 @@ def test_exit_source_position_continuous_with_non_unity_warp():
     res = render_plan(track_a.mix, track_b.mix, plan, stems_a=track_a.stems, stems_b=track_b.stems)
     out = res.audio.samples
 
+    from dcp.transitions.warp_map import PiecewiseWarpMap, compute_drums_bass_silence_time_s
+
     win_s = int(round(4.0 * sr))
     win_e = int(round(8.0 * sr))
-    avg_rate = 0.5 * (1.03 + 1.0)
-    b_tail_start = int(round(win_s / avg_rate))
+    hold_end = compute_drums_bass_silence_time_s(plan.automations, plan.duration_s)
+    wmap = PiecewiseWarpMap(plan.duration_s, 1.03, hold_end)
+    b_tail_start = wmap.source_frames_consumed(sr)
     tail_expected = track_b.mix.samples[:, b_tail_start:]
     tail_actual = out[:, win_e:]
     min_len = min(tail_expected.shape[1], tail_actual.shape[1])
@@ -625,3 +631,130 @@ def test_real_composer_does_not_score_unapplied_pitch_shift():
         f"Expected composer pitch_shift_semitones_b == 0 (unapplied shifts disabled), "
         f"got {composed.pitch_shift_semitones_b}"
     )
+
+
+def test_real_planner_overlap_kicks_stay_locked_under_10ms():
+    """Through the real planner with A at 120 BPM and B at 126 BPM, while both
+    drum stems are audible, kick onset offsets between A and B must stay < 10 ms
+    (not drift apart as B prematurely ramps back to native speed)."""
+    from dcp.transitions.planner import plan_transition
+    from tests.test_composer_and_telemetry import _make_test_analysis
+
+    sr = 22050
+    dur_s = 32.0
+
+    def _click_track(bpm: float) -> tuple[AudioBuffer, StemSet]:
+        n = int(round(dur_s * sr))
+        drums = np.zeros((2, n), dtype=np.float64)
+        bass = np.zeros((2, n), dtype=np.float64)
+        other = np.zeros((2, n), dtype=np.float64)
+        vocals = np.zeros((2, n), dtype=np.float64)
+        klen = int(0.06 * sr)
+        tk = np.arange(klen, dtype=np.float64) / sr
+        kick = np.sin(2.0 * np.pi * (60.0 + 100.0 * np.exp(-tk * 45.0)) * tk) * np.exp(-tk * 30.0)
+        beat_s = 60.0 / bpm
+        t = 0.0
+        while t < dur_s - 0.1:
+            idx = int(round(t * sr))
+            end = min(n, idx + klen)
+            drums[:, idx:end] += 0.7 * kick[: end - idx]
+            t += beat_s
+        tb = np.arange(n, dtype=np.float64) / sr
+        bass[:] = 0.15 * np.sin(2.0 * np.pi * 55.0 * tb)
+        other[:] = 0.10 * np.sin(2.0 * np.pi * 220.0 * tb)
+        mix = drums + bass + other + vocals
+        stems = StemSet(
+            {
+                "drums": AudioBuffer(drums, sr),
+                "bass": AudioBuffer(bass, sr),
+                "other": AudioBuffer(other, sr),
+                "vocals": AudioBuffer(vocals, sr),
+            },
+            "click",
+        )
+        return AudioBuffer(mix, sr), stems
+
+    mix_a, stems_a = _click_track(120.0)
+    mix_b, stems_b = _click_track(126.0)
+    db_a = tuple(float(i * 2.0) for i in range(16))
+    db_b = tuple(float(i * (4.0 * 60.0 / 126.0)) for i in range(16))
+    analysis_a = _make_test_analysis(mix_a, tempo_bpm=120.0, downbeats=db_a)
+    analysis_b = _make_test_analysis(mix_b, tempo_bpm=126.0, downbeats=db_b)
+
+    plan = plan_transition(
+        mix_a,
+        mix_b,
+        stems_a=stems_a,
+        stems_b=stems_b,
+        strategy="studio_remix",
+        analysis_a=analysis_a,
+        analysis_b=analysis_b,
+    )
+
+    # Render Song A drums alone and Song B drums alone using the exact same plan
+    # so we can measure kick-to-kick timing offset cleanly during the overlap.
+    from dcp.transitions.curves import interpolate_gain
+
+    auto_a_drums = next(a for a in plan.automations if a.source == "a" and a.stem == "drums")
+    auto_b_drums = next(a for a in plan.automations if a.source == "b" and a.stem == "drums")
+
+    zero_a = StemSet({k: AudioBuffer(np.zeros_like(v.samples), sr) for k, v in stems_a.stems.items()}, "zero")
+    zero_b = StemSet({k: AudioBuffer(np.zeros_like(v.samples), sr) for k, v in stems_b.stems.items()}, "zero")
+    only_drums_a = StemSet(
+        {k: (v if k == "drums" else AudioBuffer(np.zeros_like(v.samples), sr)) for k, v in stems_a.stems.items()},
+        "drums_only",
+    )
+    only_drums_b = StemSet(
+        {k: (v if k == "drums" else AudioBuffer(np.zeros_like(v.samples), sr)) for k, v in stems_b.stems.items()},
+        "drums_only",
+    )
+    from dataclasses import replace as dc_replace
+    from dcp.config import DEFAULT_CONFIG
+
+    isolated_features = dc_replace(
+        DEFAULT_CONFIG.dcp_features,
+        enable_generative_assets=False,
+        enable_drum_regroove=False,
+        enable_vocal_chops=False,
+    )
+    isolated_cfg = dc_replace(DEFAULT_CONFIG, dcp_features=isolated_features)
+
+    res_a = render_plan(mix_a, mix_b, plan, config=isolated_cfg, stems_a=only_drums_a, stems_b=zero_b)
+    res_b = render_plan(mix_a, mix_b, plan, config=isolated_cfg, stems_a=zero_a, stems_b=only_drums_b)
+
+    win_s = int(round(plan.start_time_s * sr))
+    win_e = int(round((plan.start_time_s + plan.duration_s) * sr))
+    rel_t = np.arange(win_e - win_s, dtype=np.float64) / sr
+    g_a = interpolate_gain(auto_a_drums.points, rel_t, curve=auto_a_drums.curve, floor_db=-120.0)
+    g_b = interpolate_gain(auto_b_drums.points, rel_t, curve=auto_b_drums.curve, floor_db=-120.0)
+
+    overlap_mask = (g_a > 0.1) & (g_b > 0.1)
+    assert np.any(overlap_mask), "Expected drum overlap region in studio_remix plan"
+
+    def _beat_peaks_ms(samples: np.ndarray) -> np.ndarray:
+        mono = np.mean(samples, axis=0) if samples.ndim == 2 else samples
+        env = np.convolve(np.abs(mono), np.ones(int(0.015 * sr)) / max(1, int(0.015 * sr)), mode="same")
+        thresh = 0.04
+        peaks, _ = signal.find_peaks(env, height=thresh, distance=int(0.25 * sr))
+        return (peaks / sr) * 1000.0
+
+    # Detect kick onsets in each isolated drum render inside the window
+    onsets_a = _beat_peaks_ms(res_a.audio.samples[:, win_s:win_e])
+    onsets_b = _beat_peaks_ms(res_b.audio.samples[:, win_s:win_e])
+
+    # Filter to kicks strictly inside the overlap region
+    offsets_ms = []
+    for oa in onsets_a:
+        idx = min(len(overlap_mask) - 1, max(0, int(round((oa * 0.001) * sr))))
+        if not overlap_mask[idx]:
+            continue
+        if len(onsets_b) == 0:
+            continue
+        nearest_b = onsets_b[np.argmin(np.abs(onsets_b - oa))]
+        diff = abs(float(nearest_b - oa))
+        if diff < 200.0:
+            offsets_ms.append(diff)
+
+    assert len(offsets_ms) >= 2, f"Expected >=2 overlapping kicks, found {len(offsets_ms)}"
+    max_off = max(offsets_ms)
+    assert max_off < 10.0, f"Max kick offset during drum overlap was {max_off:.2f} ms (must be < 10 ms)"
