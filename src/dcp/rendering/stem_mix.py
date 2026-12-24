@@ -418,7 +418,28 @@ def render_plan(
             audio_to_process = audio.samples[:, cue_start_frames:]
             warp_ratio_b = float(plan.metadata.get("warp_ratio_b", 1.0) or 1.0)
             if enable_tempo_lock and abs(warp_ratio_b - 1.0) > 0.005:
-                audio_to_process = time_stretch_phase_vocoder_numpy(audio_to_process, warp_ratio_b)
+                # Only stretch inside the transition window so the outgoing tail
+                # remains at native rate = 1.0 and matches the source exactly.
+                win_len = min(transition_frames, audio_to_process.shape[1])
+                stretched_win = time_stretch_phase_vocoder_numpy(
+                    audio_to_process[:, :win_len], warp_ratio_b
+                )
+                if stretched_win.shape[1] >= win_len:
+                    stretched_win = stretched_win[:, :win_len]
+                else:
+                    pad_w = win_len - stretched_win.shape[1]
+                    stretched_win = np.pad(stretched_win, ((0, 0), (0, pad_w)))
+                # Smoothly ramp back to unstretched tail over the last 10% of the window.
+                ramp_len = min(max(16, win_len // 10), win_len)
+                if ramp_len > 0:
+                    w = 0.5 * (1.0 - np.cos(np.pi * np.arange(ramp_len, dtype=np.float64) / ramp_len))
+                    stretched_win[:, -ramp_len:] = (
+                        stretched_win[:, -ramp_len:] * (1.0 - w)
+                        + audio_to_process[:, win_len - ramp_len : win_len] * w
+                    )
+                audio_to_process = np.concatenate(
+                    [stretched_win, audio_to_process[:, win_len:]], axis=1
+                )
 
         offset_frames = int(round(offset_s * sample_rate))
         transition_start_in_audio_s = plan.start_time_s - offset_s
@@ -537,18 +558,27 @@ def render_plan(
             floor_db=cfg.transition.fade_floor_db,
         )
 
-        stem_gain_multiplier = 1.0
-        if str(automation.source).lower() == "b":
-            comp_db = float(plan.metadata.get("loudness_compensation_db", 0.0) or 0.0)
-            if abs(comp_db) > 0.01:
-                stem_gain_multiplier = 10.0 ** (comp_db / 20.0)
-
         available = min(audio_to_process.shape[1], total_frames - offset_frames)
         if available <= 0:
             continue
+        stem_gain_env = gains[:available]
+        if str(automation.source).lower() == "b":
+            comp_db = float(plan.metadata.get("loudness_compensation_db", 0.0) or 0.0)
+            if abs(comp_db) > 0.01:
+                comp_lin = 10.0 ** (comp_db / 20.0)
+                comp_env = np.ones(available, dtype=np.float64)
+                win_len = min(available, int(round(plan.duration_s * sample_rate)))
+                if win_len > 0:
+                    ramp_len = min(max(16, win_len // 2), win_len)
+                    comp_env[:win_len] = comp_lin
+                    t_ramp = np.arange(ramp_len, dtype=np.float64) / ramp_len
+                    fade = 0.5 * (1.0 + np.cos(np.pi * t_ramp))
+                    comp_env[win_len - ramp_len : win_len] = 1.0 + (comp_lin - 1.0) * fade
+                stem_gain_env = stem_gain_env * comp_env
+
         output[
             :, offset_frames : offset_frames + available
-        ] += processed[:, :available] * (gains[np.newaxis, :available] * stem_gain_multiplier)
+        ] += processed[:, :available] * stem_gain_env[np.newaxis, :]
 
     # Inject bespoke synthesized transitional elements for Studio Remix (Song C)
     if plan.metadata.get("studio_remix") and not plan.metadata.get("degraded", False):
@@ -574,17 +604,30 @@ def render_plan(
             except Exception:
                 pass
 
-            # 2. Sub-Bass 808 Slam at impact downbeat
+            # 2. Sub-Bass 808 Slam at impact downbeat (only when Song B's low end is free)
             try:
-                root_pc = int(plan.metadata.get("bass_root_b", 2))
-                sub_db = _feat_float("sub_808_level_db", -3.0)
-                sub_808 = generate_sub_bass_808(
-                    duration_s=1.8, sr=sample_rate, root_pitch_class=root_pc, level_db=sub_db
-                )
-                sub_len = sub_808.shape[1]
-                sub_avail = min(sub_len, total_frames - impact_frame)
-                if sub_avail > 0 and impact_frame >= 0:
-                    output[:, impact_frame : impact_frame + sub_avail] += sub_808[:, :sub_avail]
+                b_low_end_free = True
+                b_stems_check = sources["b"][1]
+                if b_stems_check and "bass" in b_stems_check:
+                    b_bass = resolve("b", "bass").samples
+                    cue_f_b = int(round(cue_offset_b_s * sample_rate))
+                    b_start_f = cue_f_b + int(round(t_impact_rel * sample_rate))
+                    b_end_f = min(b_bass.shape[1], b_start_f + int(round(0.5 * sample_rate)))
+                    if b_end_f > b_start_f:
+                        b_rms = float(np.sqrt(np.mean(b_bass[:, b_start_f:b_end_f] ** 2)))
+                        b_low_end_free = b_rms < 0.05  # ~ -26 dBFS
+                if b_low_end_free:
+                    root_pc = int(plan.metadata.get("bass_root_b", 2))
+                    sub_db = _feat_float("sub_808_level_db", -3.0)
+                    sub_808 = generate_sub_bass_808(
+                        duration_s=1.8, sr=sample_rate, root_pitch_class=root_pc, level_db=sub_db
+                    )
+                    sub_len = sub_808.shape[1]
+                    sub_avail = min(sub_len, total_frames - impact_frame)
+                    if sub_avail > 0 and impact_frame >= 0:
+                        output[:, impact_frame : impact_frame + sub_avail] += sub_808[:, :sub_avail]
+                else:
+                    add_unique_note(notes, "Skipped 808 sub-bass slam: Song B low end is occupied.")
             except Exception:
                 pass
 
@@ -646,12 +689,21 @@ def render_plan(
             except Exception:
                 pass
 
-        # 6. Apply Master Bus VCA Glue Compressor & Brickwall Limiter
+        # 6. Apply Master Bus VCA Glue Compressor & Brickwall Limiter ONLY inside the transition window
         if enable_master_glue:
             try:
-                output = process_master_bus_glue_numpy(
-                    output, sr=sample_rate, threshold_db=-12.0, ratio=1.5, ceiling_dbfs=-0.5
-                )
+                glue_s = max(0, int(round(plan.start_time_s * sample_rate)))
+                glue_e = min(total_frames, int(round((plan.start_time_s + plan.duration_s) * sample_rate)))
+                if glue_e > glue_s:
+                    dry_win = output[:, glue_s:glue_e].copy()
+                    wet_win = process_master_bus_glue_numpy(
+                        dry_win, sr=sample_rate, threshold_db=-12.0, ratio=1.5, ceiling_dbfs=-0.5
+                    )
+                    output[:, glue_s:glue_e] = _blend_effect_edges(
+                        dry_win, wet_win, sample_rate,
+                        at_start=(glue_s > 0), at_end=(glue_e < total_frames),
+                        crossfade_ms=edge_xfade_ms,
+                    )
             except Exception:
                 pass
 
@@ -664,6 +716,47 @@ def render_plan(
                 if tail_avail > 0:
                     output[:, offset_f : offset_f + tail_avail] += wet_tail[:, :tail_avail] * ghost_gain
 
+    # Seam integrity: copy untouched source A before the transition window and
+    # untouched source B after the transition window so audio outside the window
+    # nulls sample-exactly against the source mixes (even with imperfect stems).
+    win_s = max(0, min(total_frames, int(round(plan.start_time_s * sample_rate))))
+    win_e = max(win_s, min(total_frames, int(round((plan.start_time_s + plan.duration_s) * sample_rate))))
+    if win_s > 0:
+        a_mix_buf = resolve("a", MIX_STEM)
+        copy_a = min(win_s, a_mix_buf.frames)
+        if copy_a > 0:
+            output[:, :copy_a] = a_mix_buf.samples[:, :copy_a]
+    if win_e < total_frames:
+        b_mix_buf = resolve("b", MIX_STEM)
+        b_tail_start = int(round((cue_offset_b_s + plan.duration_s) * sample_rate))
+        copy_b = min(total_frames - win_e, max(0, b_mix_buf.frames - b_tail_start))
+        if copy_b > 0:
+            output[:, win_e : win_e + copy_b] = b_mix_buf.samples[:, b_tail_start : b_tail_start + copy_b]
+
+    applied_window_gain_db = 0.0
+    # Window-local peak scaling: prevent clipping inside the transition window
+    # without altering untouched source audio outside it.
+    if cfg.render.prevent_clipping and win_e > win_s:
+        win_slice = output[:, win_s:win_e]
+        win_peak = float(np.max(np.abs(win_slice)))
+        if win_peak > cfg.render.peak_ceiling:
+            win_gain = cfg.render.peak_ceiling / win_peak
+            applied_window_gain_db = float(20.0 * np.log10(win_gain))
+            scaled_win = win_slice * win_gain
+            blended_win = _blend_effect_edges(
+                win_slice, scaled_win, sample_rate,
+                at_start=(win_s > 0), at_end=(win_e < total_frames),
+                crossfade_ms=max(edge_xfade_ms, 10.0),
+            )
+            output[:, win_s:win_e] = np.clip(
+                blended_win, -cfg.render.peak_ceiling, cfg.render.peak_ceiling
+            )
+            add_unique_note(
+                notes,
+                f"Window-local gain {applied_window_gain_db:.2f} dB applied inside transition "
+                f"window to prevent clipping (raw peak {win_peak:.4f}).",
+            )
+
     add_unique_note(
         notes,
         f"Rendered {len(plan.automations)} stem automation(s) with strategy "
@@ -673,13 +766,19 @@ def render_plan(
         add_unique_note(
             notes,
             "Stem-level rendering uses the provided stems; the full mixes are "
-            "not mixed in for sources driven by stems.",
+            "copied directly outside the transition window.",
         )
 
-    return finalize_output(
+    from dataclasses import replace
+
+    final_cfg = replace(cfg.render, prevent_clipping=False)
+    res = finalize_output(
         output,
         sample_rate,
-        config=cfg.render,
+        config=final_cfg,
         notes=notes,
         label="transition output",
     )
+    if applied_window_gain_db < 0.0:
+        return RenderResult(audio=res.audio, notes=res.notes, master_gain_db=applied_window_gain_db)
+    return res

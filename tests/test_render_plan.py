@@ -60,10 +60,18 @@ def test_stem_render_is_independent_for_each_stem():
     )
     result = render_plan(song_a, song_b, plan, stems_a=stems_a)
     vocals = stems_a["vocals"].samples
+    sr = song_a.sample_rate
+    win_s = int(round(plan.start_time_s * sr))
+    win_e = int(round(plan.end_time_s * sr))
 
     assert result.audio.duration_s == pytest.approx(3.5)
-    assert np.allclose(result.audio.samples[:, : vocals.shape[1]], vocals, atol=1e-12)
-    assert np.allclose(result.audio.samples[:, vocals.shape[1] :], 0.0, atol=1e-12)
+    # Untouched source A is copied before the transition window.
+    assert np.allclose(result.audio.samples[:, :win_s], song_a.samples[:, :win_s], atol=1e-12)
+    # Inside the transition window, only the unmuted vocals stem plays.
+    assert np.allclose(result.audio.samples[:, win_s:win_e], vocals[:, win_s:win_e], atol=1e-12)
+    # Untouched source B is copied after the transition window.
+    b_tail_start = int(round(plan.duration_s * sr))
+    assert np.allclose(result.audio.samples[:, win_e:], song_b.samples[:, b_tail_start:], atol=1e-12)
     assert any("Stem-level rendering" in note for note in result.notes)
 
 
@@ -424,11 +432,37 @@ def test_degraded_conservative_plan_applies_loudness_comp_without_generative_ass
 
     rendered = render_plan(song_a, song_b, plan_degraded)
     
-    # In Song B's exclusive region after the transition (t > 3.0s, e.g. 3.2s to 3.8s),
-    # Song B should be boosted by exactly expected_gain (+3.0 dB ~= 1.4125x)
-    # and no generative assets (like reverse crash, sub-808, riser) should have been added.
+    plan_uncomp = TransitionPlan(
+        strategy="conservative",
+        requested_strategy="studio_remix",
+        duration_s=2.0,
+        start_time_s=1.0,
+        end_time_s=3.0,
+        automations=(
+            StemAutomation(source="a", stem=MIX_STEM, points=points_a, curve="linear"),
+            StemAutomation(source="b", stem=MIX_STEM, points=points_b, curve="linear"),
+        ),
+        metadata={
+            "studio_remix": True,
+            "degraded": True,
+            "loudness_compensation_db": 0.0,
+        },
+    )
+    rendered_uncomp = render_plan(song_a, song_b, plan_uncomp)
+
     out_samples = rendered.audio.samples[0]
-    
+    uncomp_samples = rendered_uncomp.audio.samples[0]
+
+    # Inside window around t=2.0s (1.0s into the 2.0s window, before ramp-back completes).
+    b_win_start = int(1.9 * sr)
+    b_win_end = int(2.0 * sr)
+    win_rms = np.sqrt(np.mean(np.square(out_samples[b_win_start:b_win_end])))
+    uncomp_rms = np.sqrt(np.mean(np.square(uncomp_samples[b_win_start:b_win_end])))
+    assert win_rms > uncomp_rms * 1.15, (
+        f"Expected boosted RMS inside window (> {uncomp_rms * 1.15:.4f}), got {win_rms:.4f}"
+    )
+
+    # Outside window after exit (t > 3.0s): Song B is untouched at 1.0x (0 dB).
     b_out_start = int(3.2 * sr)
     b_out_end = int(3.8 * sr)
     raw_b_start = int(2.2 * sr)
@@ -436,8 +470,8 @@ def test_degraded_conservative_plan_applies_loudness_comp_without_generative_ass
 
     measured_rms = np.sqrt(np.mean(np.square(out_samples[b_out_start:b_out_end])))
     raw_b_rms = np.sqrt(np.mean(np.square(song_b.samples[0, raw_b_start:raw_b_end])))
-    
+
     actual_gain = measured_rms / raw_b_rms
-    assert abs(actual_gain - expected_gain) < 0.01, f"Expected gain {expected_gain:.4f}, got {actual_gain:.4f}"
+    assert abs(actual_gain - 1.0) < 1e-4, f"Expected unity gain 1.0000 after exit, got {actual_gain:.4f}"
 
 
