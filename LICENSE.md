@@ -1,19 +1,10 @@
-# License status: decision pending
+# Licensing
 
-This repository is a **pre-release prototype**. No final open-source or
-commercial license has been selected or granted yet.
+**DCP Core** (the contents of this repository) is licensed under the **MIT License**. See [`LICENSE`](LICENSE) for the full license text.
 
-Unless and until a license file approved by the project owner is added, the
-default copyright rules apply: the code may be viewed, but it is not licensed
-for redistribution, modification, or commercial use.
+## Scope & Two-Tier Boundary
 
-The intended direction is:
+- **DCP Core (this repository):** Permissively licensed open-source foundation under the [MIT License](LICENSE).
+- **DCP Advanced SDK:** Separately licensed proprietary code, kept outside this repository. Nothing in `LICENSE` grants rights to proprietary Advanced SDK code that is not included here.
 
-- **DCP Core**: a permissively licensed open-source foundation.
-- **DCP Advanced**: separately licensed proprietary code, kept outside this
-  repository.
-
-The MIT and Apache-2.0 options, including their trade-offs and third-party
-dependency considerations, are documented in `docs/licensing.md`. Selecting a
-license, publishing the project, and any commercial terms require the owner's
-explicit authorization and, where appropriate, legal review.
+Third-party dependency considerations and commercial notes are documented in [`docs/licensing.md`](docs/licensing.md).

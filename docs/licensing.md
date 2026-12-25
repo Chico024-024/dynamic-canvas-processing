@@ -6,17 +6,11 @@
 
 ## Current status
 
-- **No license has been selected or granted.**
-- The repository is a pre-release prototype.
-- `LICENSE.md` is a placeholder; default copyright applies until an approved
-  license is added.
-- DCP Core has not been published, and no commercial terms have been offered.
-- Nothing in this repository should be read as permission to redistribute,
-  modify, or commercially exploit the code.
+- **DCP Core (this repository) is licensed under the MIT License.** See [`LICENSE`](../LICENSE) for the full license text and [`LICENSE.md`](../LICENSE.md) for the summary of the two-tier boundary.
+- **DCP Advanced SDK** remains separately licensed proprietary code kept outside this repository.
+- Third-party dependencies, native libraries, and optional model weights retain their own licenses as noted below.
 
-Selecting a license, publishing the project, accepting contributions under a
-contribution policy, and entering commercial agreements require the project
-owner's explicit authorization and legal review.
+Commercial terms, trademark clearance, and any contribution policy should still be reviewed with qualified counsel before commercial launch.
 
 ## The intended split
 

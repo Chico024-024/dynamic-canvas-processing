@@ -15,7 +15,7 @@ and it does not bundle a source-separation model.
 - **DCP Core (Open Source Basic Engine):** Permissively licensed public foundation. Offline deterministic rendering, 5 rule-based strategies + RATO candidate optimization, chroma-based key detection, downbeat snap, pluggable contracts for librosa beat tracking and Demucs source separation, CLI (`dcp`), and visual HTML previewer.
 - **DCP Advanced SDK (Royalty & Licensing Kit):** Commercial SDK designed to be embedded in streaming services (Spotify, Apple Music, Tidal, etc.) and player apps on a royalty/licensing basis. Adds real-time low-latency playback precomputing, deep neural phrase segmentation, phase-aligned time-stretching, neural harmonic modulation, and a learned quality ranking model.
 
-See [`LICENSE.md`](LICENSE.md) and [`docs/licensing.md`](docs/licensing.md).
+See [`LICENSE`](LICENSE) (MIT License) and [`docs/licensing.md`](docs/licensing.md).
 
 ## What is implemented
 
