@@ -1,19 +1,32 @@
 # DCP - Dynamic Canvas Processing
 
-DCP is an offline music-transition engine. Its long-term goal is to make the
-boundary between two songs sound composed rather than merely crossfaded: vocals
-finish naturally, instrumental layers overlap deliberately, low end does not
-pile up, and timing decisions are explained and testable.
+DCP is an offline, CPU-first music-transition engine. Its goal is to make the
+boundary between two songs sound composed (**"Song C"**) rather than merely
+crossfaded: vocals finish cleanly, instrumental layers overlap deliberately,
+low end does not pile up, beats stay locked through the overlap, and timing
+decisions are explained and testable.
 
-This repository is the **DCP Core 0.1 prototype**: a runnable, CPU-only,
-explainable foundation. It is not a streaming service, not a real-time engine,
-and it does not bundle a source-separation model.
+This repository is **DCP Core**, licensed under the [MIT License](LICENSE). It
+runs locally on CPU (no cloud uploads or forced network calls) and stays fully
+independent of the separate proprietary Advanced SDK.
 
-**Status:** All 265 automated tests passing. The full synthetic demo renders and validates both a conventional crossfade and a stem-level DCP transition, and generates an interactive HTML preview. Core includes lightweight harmonic key detection, downbeat snapping, a Demucs stem separation adapter, and a visual previewer, all while remaining independent of proprietary Advanced features.
+**Status:** **356 passed, 3 skipped** automated tests (Linux, Python 3.12;
+3 optional `librosa` tests skipped when not installed). The repository includes
+the autonomous **Song C** composer (`studio_remix`), `PiecewiseWarpMap`
+beat-locked tempo warping, exact source-copy seams with residual fading, a
+contiguous look-ahead peak limiter, chunked zero-dependency DSP stem separation,
+optional **Demucs** / **BS-RoFormer** adapters, the CLI (`dcp`), a local web
+UI (`python -m dcp.ui_server`), an interactive HTML previewer (`dcp visualize`),
+and the `dcp-core/` C++ DSP library.
 
 **Two-Tier Architecture & Licensing:**
-- **DCP Core (Open Source Basic Engine):** Permissively licensed public foundation. Offline deterministic rendering, 5 rule-based strategies + RATO candidate optimization, chroma-based key detection, downbeat snap, pluggable contracts for librosa beat tracking and Demucs source separation, CLI (`dcp`), and visual HTML previewer.
-- **DCP Advanced SDK (Royalty & Licensing Kit):** Commercial SDK designed to be embedded in streaming services (Spotify, Apple Music, Tidal, etc.) and player apps on a royalty/licensing basis. Adds real-time low-latency playback precomputing, deep neural phrase segmentation, phase-aligned time-stretching, neural harmonic modulation, and a learned quality ranking model.
+- **DCP Core (MIT License, this repository):** Offline deterministic rendering,
+  autonomous `studio_remix` Song C bridge composer, 5 rule-based strategies +
+  RATO candidate optimization, chroma-based key detection, downbeat snapping,
+  chunked DSP stem separation, pluggable Demucs/Roformer/librosa adapters, CLI,
+  and local Web Studio UI.
+- **DCP Advanced SDK (Separate Proprietary Package):** Commercial SDK kept
+  outside this repository for embedding in streaming services and player apps.
 
 See [`LICENSE`](LICENSE) (MIT License) and [`docs/licensing.md`](docs/licensing.md).
 
@@ -292,11 +305,28 @@ supplied stem.
 | `atmospheric` | Requires stems. Uses a longer overlap (1.4x requested, at least 10 seconds, clamped to the shorter track), keeps vocals apart, and applies two cascaded one-pole low-pass sweeps to the `other` stems. Falls back to `conservative` without stems. |
 | `conservative` | Predictable full-mix smooth fade with no tempo, key, stem, or phrase assumptions. |
 | `optimized` | Generates several candidate stem-timing plans, renders and scores each against a normalized objective (`loudness`, `continuity`, `vocal`, `rhythm`, `distortion`, `complexity`; `musical` is a placeholder), and returns the lowest-scoring plan. Requires stems for at least one song, otherwise falls back to `conservative`. |
+| `studio_remix` | Autonomous **Song C** bridge composer: selects launchpad/impact phrases, archetype (`VACUUM_BREATH_DROP`, `CONTINUOUS_CROSS_FILTER`, `POLYRHYTHMIC_4_3_PIVOT`, `GHOST_WASH_SUSPENSION`), holds Song A's tempo through drum/bass overlap via `PiecewiseWarpMap`, gates 808 sub-bass slam on low-end availability, and allows freeze reverb and transition tails to decay past the window. |
 | `auto` | Chooses `rhythmic` if tempo is reliable, otherwise `stem_level` if any stems are supplied, otherwise `conservative`. |
 
 Every strategy returns a `TransitionPlan` with reasoning and warnings. A plan is
 validated before rendering. Strategy names from installed Advanced plugins
 cannot replace Core names.
+
+## Web Studio UI
+
+Launch the local browser interface for uploading two songs and generating a
+transition:
+
+```bash
+python -m dcp.ui_server --no-browser
+```
+
+For remote/headless environments (such as GitHub Codespaces), bind to all
+interfaces:
+
+```bash
+python -m dcp.ui_server --host 0.0.0.0 --port 8000 --no-browser
+```
 
 ## Audio and rendering policy
 
@@ -306,10 +336,14 @@ cannot replace Core names.
   resampling and mono/stereo conversion; the plan/report records this.
 - WAV output defaults to 24-bit PCM. Original sample rate and channel count are
   preserved unless adaptation is required.
-- Output duration for a plan is
-  `max(duration(A), plan.start_time_s + duration(B))`.
-- If the rendered peak exceeds 0.999, a master gain is applied and noted, unless
-  clipping prevention is disabled.
+- Untouched source A (before the transition window) and source B (after the
+  window, aligned via `PiecewiseWarpMap`) are copied directly so audio outside
+  the transition nulls against the source mixes.
+- When rendering imperfect stems (`sum(stems) != mix`), residuals fade cleanly
+  across entry and exit seams.
+- A contiguous look-ahead peak limiter with raised-cosine edge easing prevents
+  clipping inside the processed region (window + ringing tails) without scaling
+  untouched source audio.
 - Automatic gain decisions are deterministic.
 
 ## Validation
@@ -332,19 +366,18 @@ work.
 ## Tests
 
 ```bash
-.venv/Scripts/python.exe -m pytest -q
+.venv/bin/pytest -q
 ```
 
-Verified result: **265 passed** in 36.94 seconds with the optional librosa
-0.11.0 and PyTorch 2.15.0 (CPU) backends installed (runtime varies with machine
-load). Optional backends are not required for Core rendering. The suite covers
-audio I/O,
-synthetic determinism and exact stem reconstruction, analysis, gain curves,
-filter effects, crossfade behavior, plan validation, stem coverage, every Core
-strategy, detected-beat planning, the objective-based optimizer, the pluggable
-scorer contract, local preference labeling and its JSONL schema, fallback
-behavior, Advanced-plugin absence/failure, validation metrics, CLI exit codes,
-and the end-to-end demo.
+Verified result: **356 passed, 3 skipped** on Linux (Python 3.12, CPU PyTorch
+and Demucs installed; the 3 skipped tests require the optional `librosa` extra).
+Optional backends are not required for Core rendering. The suite covers audio
+I/O, synthetic determinism, analysis, gain curves, filter effects, crossfade
+behavior, plan validation, stem coverage, every Core strategy, `studio_remix`
+composer and telemetry, `PiecewiseWarpMap` beat-locked overlap, exact source
+seams and residual fading, look-ahead peak limiting, freeze tails, the web UI
+server (including path-traversal protection), CLI exit codes, and the
+end-to-end demo.
 
 ## Project layout
 
@@ -352,18 +385,23 @@ and the end-to-end demo.
 src/dcp/
   audio_io.py       audio loading, saving, resampling, stem directories
   models.py         AudioBuffer, StemSet, error types
-  config.py         frozen analysis/transition/render configuration
+  config.py         frozen analysis/transition/render/feature configuration
   synthetic.py      deterministic demo music and stems
-  analysis/         basic measurements, optional librosa beat tracking
-  stems/            replaceable stem-separation interface
-  transitions/      plan model, curves, strategies, quality scoring, optimizer
-  rendering/        crossfade baseline, plan renderer, filters
+  analysis/         native beat/downbeat/LUFS, key detection, optional librosa/neural
+  stems/            chunked DSP splitter, Demucs & BS-RoFormer adapters, hierarchical
+  transitions/      plan model, curves, strategies, composer, warp_map, optimizer
+  rendering/        crossfade, stem_mix, Song C synth, drum regroove, vocal chop
   validation/       checks, metrics, objective comparison
+  ui_server.py      local Web Studio HTTP server
+  static/           Web Studio frontend assets
+  visualizer.py     standalone HTML A/B transition previewer
   advanced.py       optional Advanced entry-point discovery
   labeling.py       local pairwise preference sessions and JSONL logging
   demo.py           reproducible end-to-end demo
   cli.py            command-line interface
-tests/              265 automated tests
+dcp-core/           CMake C++ DSP library (dither, fdn_reverb, oversample,
+                    phase_vocoder, sidechain, zdf_svf)
+tests/              automated test suite (356 passed, 3 skipped)
 examples/demo.py    demo wrapper
 docs/               architecture, feature matrix, roadmap, licensing
 ```
