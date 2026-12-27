@@ -491,12 +491,11 @@ def process_master_bus_glue_numpy(
 
     glued = stereo * comp_gain[np.newaxis, :]
 
-    # Brickwall soft limiter ceiling
-    ceiling_linear = float(np.power(10.0, ceiling_dbfs / 20.0))
-    max_val = np.max(np.abs(glued))
-    if max_val > ceiling_linear:
-        # Soft tanh saturation above ceiling
-        glued = ceiling_linear * np.tanh(glued / ceiling_linear)
+    # Peak limiting that leaves material below the ceiling untouched.
+    from .common import true_peak_gain
+
+    gain = true_peak_gain(glued, sr, float(10.0 ** (ceiling_dbfs / 20.0)))
+    glued = (glued * gain).astype(np.float32)
 
     if was_mono:
         return glued[:1] if audio.ndim == 2 else glued[0]

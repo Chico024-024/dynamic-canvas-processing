@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import numpy as np
+from .common import true_peak_envelope, true_peak_gain
 from dataclasses import replace
-from scipy.ndimage import minimum_filter1d, uniform_filter1d
 
 from ..audio_io import match_format
 from ..config import DEFAULT_CONFIG, DCPConfig
@@ -227,6 +227,20 @@ def rendered_duration_s(
     cue_s = float(plan.metadata.get("cue_offset_b_s", 0.0) or 0.0)
     remaining_b = max(0.0, song_b.duration_s - max(0.0, cue_s))
     return max(song_a.duration_s, plan.start_time_s + remaining_b)
+
+
+def _declick(asset, sample_rate, fade_in_s=0.003, fade_out_s=0.03):
+    """Raised-cosine edges so an injected sound never starts or stops abruptly."""
+    out = np.array(asset, copy=True)
+    for seconds, at_end in ((fade_in_s, False), (fade_out_s, True)):
+        n = min(out.shape[-1] // 2, int(round(seconds * sample_rate)))
+        if n > 1:
+            ramp = 0.5 * (1.0 - np.cos(np.pi * np.arange(n) / n))
+            if at_end:
+                out[..., -n:] *= ramp[::-1]
+            else:
+                out[..., :n] *= ramp
+    return out
 
 
 def render_plan(
@@ -633,6 +647,7 @@ def render_plan(
                 rev_crash = generate_reverse_crash(
                     duration_s=crash_dur, sr=sample_rate, level_db=crash_db
                 )
+                rev_crash = _declick(rev_crash, sample_rate)
                 crash_len = rev_crash.shape[1]
                 crash_start = max(0, impact_frame - crash_len)
                 crash_avail = min(crash_len, total_frames - crash_start)
@@ -659,6 +674,7 @@ def render_plan(
                     sub_808 = generate_sub_bass_808(
                         duration_s=1.8, sr=sample_rate, root_pitch_class=root_pc, level_db=sub_db
                     )
+                    sub_808 = _declick(sub_808, sample_rate)
                     sub_len = sub_808.shape[1]
                     sub_avail = min(sub_len, total_frames - impact_frame)
                     if sub_avail > 0 and impact_frame >= 0:
@@ -675,6 +691,7 @@ def render_plan(
                 riser = generate_noise_riser(
                     duration_s=riser_dur, sr=sample_rate, level_db=riser_db, sidechain_bpm=bpm_pre
                 )
+                riser = _declick(riser, sample_rate)
                 riser_start = int(round((plan.start_time_s + t_intro_rel) * sample_rate))
                 riser_avail = min(riser.shape[1], total_frames - riser_start)
                 if riser_avail > 0 and riser_start >= 0:
@@ -696,6 +713,7 @@ def render_plan(
                     chops = generate_vocal_chops(
                         vocal_tail, sr=sample_rate, bpm=bpm_post, duration_s=res_dur, level_db=chop_db
                     )
+                    chops = _declick(chops, sample_rate)
                     chops_avail = min(chops.shape[1], total_frames - impact_frame)
                     if chops_avail > 0 and impact_frame >= 0:
                         output[:, impact_frame : impact_frame + chops_avail] += chops[:, :chops_avail]
@@ -712,6 +730,7 @@ def render_plan(
                     regrooved = regroove_drums_half_time(
                         raw_drums, sr=sample_rate, bpm=bpm_post, duration_s=pocket_dur
                     )
+                    regrooved = _declick(regrooved, sample_rate)
                     from scipy import signal
                     sos_hp = signal.butter(
                         2, min(100.0, sample_rate * 0.45) / (0.5 * sample_rate), btype="highpass", output="sos"
@@ -832,28 +851,29 @@ def render_plan(
     processed_mask[win_s:region_e] = True
     if cfg.render.prevent_clipping and win_e > win_s:
         ceiling = cfg.render.peak_ceiling
-        level = np.max(np.abs(output), axis=0)
-        required = np.ones_like(level)
-        over = processed_mask & (level > ceiling)
-        if np.any(over):
-            required[over] = ceiling / level[over]
-            span = max(2, int(round(0.05 * sample_rate)))
-            gain = uniform_filter1d(minimum_filter1d(required, 2 * span + 1), span)
-            # Ease gain reduction to zero at both edges so neither one can step.
-            gain[~processed_mask] = 1.0
-            edge = min(int(round(0.005 * sample_rate)), (region_e - win_s) // 2)
+        ceiling = min(ceiling, float(10.0 ** (-1.0 / 20.0)))  # -1 dBTP
+        region = output[:, win_s:region_e]
+        if true_peak_envelope(region).max(initial=0.0) > ceiling:
+            gain = true_peak_gain(region, sample_rate, ceiling)
+            # Return to unity at both edges so the seams cannot step.
+            edge = min(int(round(0.005 * sample_rate)), gain.size // 2)
             if edge > 1:
                 ramp = 0.5 * (1.0 - np.cos(np.pi * np.arange(edge) / edge))
-                gain[win_s : win_s + edge] = 1.0 - (1.0 - gain[win_s : win_s + edge]) * ramp
-                gain[region_e - edge : region_e] = 1.0 - (1.0 - gain[region_e - edge : region_e]) * ramp[::-1]
-            output *= gain[np.newaxis, :]
-            output[:, processed_mask] = np.clip(output[:, processed_mask], -ceiling, ceiling)
-            applied_window_gain_db = float(20.0 * np.log10(required.min()))
+                gain[:edge] = 1.0 - (1.0 - gain[:edge]) * ramp
+                gain[-edge:] = 1.0 - (1.0 - gain[-edge:]) * ramp[::-1]
+            region *= gain
+            # Safety clamp for the few samples inside the edge ramps.
+            np.clip(region, -cfg.render.peak_ceiling, cfg.render.peak_ceiling, out=region)
+            applied_window_gain_db = float(20.0 * np.log10(gain.min()))
             add_unique_note(
                 notes,
                 f"Peak limiter reduced gain by up to {-applied_window_gain_db:.2f} dB "
                 "around transient peaks to prevent clipping.",
             )
+
+    for label, part in (("Song A", output[:, :win_s]), ("Song B", output[:, region_e:])):
+        if part.size and np.abs(part).max() > 10.0 ** (-1.0 / 20.0):
+            add_unique_note(notes, f"{label} source is already above -1 dBFS; copied unchanged.")
 
     add_unique_note(
         notes,

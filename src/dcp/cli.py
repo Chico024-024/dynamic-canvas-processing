@@ -479,7 +479,11 @@ def _cmd_demo(args: argparse.Namespace) -> int:
     )
     return (
         0
-        if result.baseline_report.passed and result.dcp_report.passed
+        if (
+            result.baseline_report.passed
+            and result.dcp_report.passed
+            and result.studio_report.passed
+        )
         else 1
     )
 

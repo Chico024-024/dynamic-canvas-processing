@@ -69,3 +69,26 @@ def finalize_output(
 def add_unique_note(notes: list[str], note: str) -> None:
     if note not in notes:
         notes.append(note)
+
+
+def true_peak_envelope(samples, oversample=4):
+    """Per-sample inter-sample peak, estimated by polyphase oversampling."""
+    from scipy.signal import resample_poly
+    x = np.atleast_2d(np.asarray(samples, dtype=np.float64))
+    up = np.abs(resample_poly(x, oversample, 1, axis=-1)).max(axis=0)
+    return up[: x.shape[-1] * oversample].reshape(-1, oversample).max(axis=1)
+
+
+def true_peak_gain(samples, sample_rate, ceiling):
+    """Look-ahead gain curve that keeps the true peak at or below ``ceiling``."""
+    from scipy.ndimage import minimum_filter1d, uniform_filter1d
+    x = np.atleast_2d(np.asarray(samples, dtype=np.float64))
+    total = np.ones(x.shape[-1])
+    span = max(2, int(round(0.01 * sample_rate)))
+    for _ in range(4):  # gain changes can create small new overshoots
+        level = true_peak_envelope(x * total)
+        if level.size == 0 or level.max() <= ceiling * 1.0005:
+            break
+        need = np.minimum(1.0, ceiling / np.maximum(level, 1e-12))
+        total *= uniform_filter1d(minimum_filter1d(need, 2 * span + 1), span)
+    return total

@@ -206,6 +206,35 @@ def _fade_points(
     return tuple(deduped)
 
 
+def _equal_power_points(duration, start, end, floor_db):
+    """Constant-power out/in pair, so a stem handoff does not dip at its midpoint."""
+    theta = np.linspace(0.0, np.pi / 2.0, 17)
+    times = np.linspace(start, end, theta.size)
+    out_db = np.maximum(20 * np.log10(np.maximum(np.cos(theta), 1e-6)), floor_db)
+    in_db = np.maximum(20 * np.log10(np.maximum(np.sin(theta), 1e-6)), floor_db)
+    def build(values, before, after):
+        pts = [GainPoint(0.0, float(before))] if start > 1e-6 else []
+        pts += [GainPoint(float(t), float(v)) for t, v in zip(times, values)]
+        if end < duration - 1e-6:
+            pts.append(GainPoint(float(duration), float(after)))
+        return tuple(pts)
+    return build(out_db, 0.0, floor_db), build(in_db, floor_db, 0.0)
+
+
+def _bass_swap_points(context, duration, floor_db, fade=0.03):
+    """Hand the low end over on one Song A downbeat, never stacking basslines."""
+    fade = min(fade, 0.2 * duration)
+    plan_start = max(0.0, context.song_a.duration_s - duration)
+    inside = [d - plan_start for d in context.analysis_a.downbeat_times_s
+              if 0.25 * duration <= d - plan_start <= 0.75 * duration]
+    swap = min(inside, key=lambda t: abs(t - 0.5 * duration)) if inside else 0.5 * duration
+    out = (GainPoint(0.0, 0.0), GainPoint(swap - fade, 0.0),
+           GainPoint(swap, floor_db), GainPoint(duration, floor_db))
+    into = (GainPoint(0.0, floor_db), GainPoint(swap, floor_db),
+            GainPoint(swap + fade, 0.0), GainPoint(duration, 0.0))
+    return out, into
+
+
 def _beat_aligned_rhythm(
     context: TransitionContext,
     *,
@@ -482,6 +511,28 @@ class StemLevelStrategy:
                 )
             )
 
+        # Paired drums/other hand over at constant power; bass swaps on a downbeat.
+        replacements = {}
+        for stem in ("drums", "other"):
+            if stem in view_a and stem in view_b:
+                begin = _B_WINDOWS[stem][0] * duration
+                finish = _A_WINDOWS[stem][1] * duration
+                if finish > begin:
+                    pair = _equal_power_points(duration, begin, finish, floor_db)
+                    replacements["a", stem], replacements["b", stem] = pair
+        if "bass" in view_a and "bass" in view_b:
+            replacements["a", "bass"], replacements["b", "bass"] = _bass_swap_points(
+                context, duration, floor_db
+            )
+        import dataclasses
+
+        automations = [
+            dataclasses.replace(x, points=replacements[(x.source, x.stem)])
+            if (x.source, x.stem) in replacements
+            else x
+            for x in automations
+        ]
+
         a_vocals_end = _A_WINDOWS["vocals"][1] * duration
         b_vocals_start = _B_WINDOWS["vocals"][0] * duration
         reasoning.append(
@@ -519,9 +570,8 @@ class StemLevelStrategy:
             )
         if "bass" in view_a and "bass" in view_b:
             reasoning.append(
-                f"Song A's bass is faded out by "
-                f"{_A_WINDOWS['bass'][1] * duration:.2f}s while Song B's bass "
-                "arrives earlier, reducing low-end overlap."
+                "Bass swaps from Song A to Song B on a Song A downbeat, so the "
+                "two basslines never stack."
             )
         else:
             reasoning.append(
@@ -1597,7 +1647,7 @@ class StudioRemixStrategy:
         if t_impact >= duration_s - 0.01:
             t_impact = max(t_breath + 0.01, duration_s - 0.01)
 
-        eps_cut = min(0.005, max(0.001, (t_impact - t_breath) * 0.15)) if t_impact > t_breath else 0.005
+        eps_cut = min(0.030, 0.5 * (t_impact - t_breath)) if t_impact > t_breath else 0.025
 
         # --- Robust helper functions with strict validation ---
         def clamp_time(t: float) -> float:

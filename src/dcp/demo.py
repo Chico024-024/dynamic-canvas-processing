@@ -38,6 +38,7 @@ class DemoResult:
     analyses: tuple[TrackAnalysis, TrackAnalysis]
     baseline_report: ValidationReport
     dcp_report: ValidationReport
+    studio_report: ValidationReport
     comparison: dict[str, object]
     elapsed_s: float
 
@@ -174,6 +175,22 @@ def run_demo(
         track_a.mix.duration_s + track_b.mix.duration_s - transition
     )
     dcp_expected = rendered_duration_s(track_a.mix, track_b.mix, plan)
+    studio_plan = plan_transition(
+        track_a.mix, track_b.mix, stems_a=track_a.stems, stems_b=track_b.stems,
+        strategy="studio_remix", duration_s=transition,
+        analysis_a=analysis_a, analysis_b=analysis_b,
+    )
+    studio = render_plan(track_a.mix, track_b.mix, studio_plan,
+                         stems_a=track_a.stems, stems_b=track_b.stems)
+    studio_path = root / "dcp_studio_remix.wav"
+    save_audio(studio_path, studio.audio)
+    studio_report = validate_audio(
+        studio.audio,
+        expected_duration_s=rendered_duration_s(track_a.mix, track_b.mix, studio_plan),
+        expected_sample_rate=track_a.mix.sample_rate,
+        expected_channels=track_a.mix.channels,
+    )
+    say(f"  Studio Remix validation: {'PASS' if studio_report.passed else 'FAIL'}")
     baseline_report = validate_audio(
         baseline.audio,
         expected_duration_s=baseline_expected,
@@ -218,6 +235,7 @@ def run_demo(
             "stems_b": _relative(stem_b_dir, root),
             "baseline": _relative(baseline_path, root),
             "dcp": _relative(dcp_path, root),
+            "studio_remix": _relative(studio_path, root),
         },
         "songs": {
             "a": {
@@ -242,6 +260,12 @@ def run_demo(
                 "notes": list(dcp_render.notes),
                 "master_gain_db": round(dcp_render.master_gain_db, 4),
                 "validation": dcp_report.to_dict(),
+            },
+            "studio_remix": {
+                "file": _relative(studio_path, root),
+                "notes": list(studio.notes),
+                "master_gain_db": round(studio.master_gain_db, 4),
+                "validation": studio_report.to_dict(),
             },
         },
         "comparison": comparison,
@@ -293,6 +317,7 @@ def run_demo(
     say(f"  Stems B:   {stem_b_dir}")
     say(f"  Baseline:  {baseline_path}")
     say(f"  DCP:       {dcp_path}")
+    say(f"  Studio:    {studio_path}")
     say(f"  Plan:      {plan_path}")
     say(f"  Report:    {report_path}")
     if preview_path and preview_path.exists():
@@ -300,7 +325,8 @@ def run_demo(
     say(
         f"  Validation: baseline "
         f"{'PASS' if baseline_report.passed else 'FAIL'}, DCP "
-        f"{'PASS' if dcp_report.passed else 'FAIL'}"
+        f"{'PASS' if dcp_report.passed else 'FAIL'}, Studio Remix "
+        f"{'PASS' if studio_report.passed else 'FAIL'}"
     )
     say(f"  Elapsed:   {elapsed:.2f}s")
 
@@ -314,6 +340,7 @@ def run_demo(
         analyses=(analysis_a, analysis_b),
         baseline_report=baseline_report,
         dcp_report=dcp_report,
+        studio_report=studio_report,
         comparison=comparison,
         elapsed_s=elapsed,
     )

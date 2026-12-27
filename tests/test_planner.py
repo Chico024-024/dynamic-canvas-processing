@@ -114,10 +114,12 @@ def test_stem_level_strategy_builds_independent_automation(synthetic_pair):
     )
     assert vocals_b.points[-1].time_s == pytest.approx(8.0)
     assert vocals_b.points[-1].gain_db == pytest.approx(0.0)
-    assert any(
-        point.time_s == pytest.approx(0.55 * 8.0) and point.gain_db < -100
-        for point in bass_a.points
-    )
+    # Bass hands over on one downbeat: A reaches the floor where B starts rising.
+    bass_b = plan.automation_for("b", "bass")
+    a_out = min(p.time_s for p in bass_a.points if p.gain_db < -100)
+    b_in = max(p.time_s for p in bass_b.points if p.gain_db < -100)
+    assert a_out == pytest.approx(b_in)
+    assert 0.25 * 8.0 <= a_out <= 0.75 * 8.0
     assert plan.metadata["stem_aware"] is True
     assert any("independent" in reason for reason in plan.reasoning)
 
