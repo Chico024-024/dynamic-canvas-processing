@@ -324,8 +324,8 @@ def build_mashup_gain_profiles(
         ],
         ("a", "other"): [
             (t0, 0.0),
-            (t_swap, -4.0),
-            (t_breath_s, -16.0),
+            (t_swap, -8.0),
+            (t_breath_s, -24.0),
             (t_impact_s, floor_db),
             (t_end, floor_db),
         ],

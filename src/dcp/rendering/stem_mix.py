@@ -1087,6 +1087,8 @@ def render_plan(
         and "drums" in stems_b
     )
     mashup_pitch_semitones = float(plan.metadata.get("mashup_pitch_shift_semitones", 0.0) or 0.0)
+    if plan.metadata.get("studio_remix") and plan.metadata.get("mashup_reason"):
+        add_unique_note(notes, str(plan.metadata["mashup_reason"]))
     raw_pitch_target = str(plan.metadata.get("mashup_pitch_target", "auto") or "auto").lower()
     if abs(mashup_pitch_semitones) < 0.05:
         mashup_pitch_target = "none"
@@ -2058,7 +2060,7 @@ def render_plan(
         region = output[:, win_s:region_e]
         if true_peak_envelope(region).max(initial=0.0) > ceiling:
             gain = true_peak_gain(region, sample_rate, ceiling)
-            edge = min(int(round(0.005 * sample_rate)), gain.size // 2)
+            edge = min(int(round(0.18 * sample_rate)), gain.size // 3)
             if edge > 1:
                 ramp = 0.5 * (1.0 - np.cos(np.pi * np.arange(edge) / edge))
                 gain[:edge] = 1.0 - (1.0 - gain[:edge]) * ramp
