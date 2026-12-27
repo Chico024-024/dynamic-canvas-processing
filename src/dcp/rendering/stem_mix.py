@@ -609,6 +609,53 @@ def render_plan(
         if available <= 0:
             continue
         stem_gain_env = gains[:available]
+        if (
+            plan.metadata.get("studio_remix")
+            and str(automation.source).lower() == "a"
+            and str(automation.stem).lower() == "vocals"
+            and sources["b"][1]
+            and "vocals" in sources["b"][1]
+        ):
+            try:
+                from scipy.signal import butter, sosfiltfilt
+
+                b_voc = resolve("b", "vocals").samples
+                cue_f_b = int(round(cue_offset_b_s * sample_rate))
+                # Focus on the final 2–4 beats of the overlap window.
+                bpm_duck = float(plan.metadata.get("bpm_post") or plan.metadata.get("bpm_pre") or 120.0)
+                duck_tail_s = min(plan.duration_s, max(0.5, 3.0 * (60.0 / max(bpm_duck, 40.0))))
+                duck_end_f = min(available, int(round((transition_start_in_audio_s + plan.duration_s) * sample_rate)))
+                duck_start_f = max(0, duck_end_f - int(round(duck_tail_s * sample_rate)))
+                if duck_end_f - duck_start_f > 64:
+                    seg_len = duck_end_f - duck_start_f
+                    b_seg_s = cue_f_b + max(0, duck_start_f - int(round(transition_start_in_audio_s * sample_rate)))
+                    b_seg_e = min(b_voc.shape[1], b_seg_s + seg_len)
+                    if b_seg_e - b_seg_s > 64:
+                        b_mono = np.mean(b_voc[:, b_seg_s:b_seg_e], axis=0)
+                        env_win = max(1, int(round(0.05 * sample_rate)))
+                        b_env = np.sqrt(
+                            np.convolve(b_mono ** 2, np.ones(env_win) / env_win, mode="same")
+                        )
+                        if b_env.size < seg_len:
+                            b_env = np.pad(b_env, (0, seg_len - b_env.size))
+                        # Normalize trigger energy against -26 dBFS floor (~0.05) -> 0..1
+                        activity = np.clip((b_env[:seg_len] - 0.02) / 0.12, 0.0, 1.0)
+                        # Up to ~2.5 dB cut in 1.5–3.5 kHz presence band
+                        duck_depth = 1.0 - 10.0 ** (-2.5 / 20.0)
+                        cut_env = (duck_depth * activity).astype(np.float64)
+                        nyq = 0.5 * sample_rate
+                        lo, hi = 1500.0 / nyq, min(0.95, 3500.0 / nyq)
+                        if 0.0 < lo < hi:
+                            sos = butter(2, [lo, hi], btype="bandpass", output="sos")
+                            a_tail = processed[:, duck_start_f:duck_end_f]
+                            presence = sosfiltfilt(sos, a_tail, axis=1)
+                            processed[:, duck_start_f:duck_end_f] = a_tail - presence * cut_env[np.newaxis, :]
+                            add_unique_note(
+                                notes,
+                                "Applied gentle 2.5 dB presence-band (1.5-3.5 kHz) ducking on Song A vocal tail.",
+                            )
+            except Exception:
+                pass
         if str(automation.source).lower() == "b":
             comp_db = float(plan.metadata.get("loudness_compensation_db", 0.0) or 0.0)
             if abs(comp_db) > 0.01:
@@ -681,6 +728,47 @@ def render_plan(
                         output[:, impact_frame : impact_frame + sub_avail] += sub_808[:, :sub_avail]
                 else:
                     add_unique_note(notes, "Skipped 808 sub-bass slam: Song B low end is occupied.")
+                    # Non-low-end fallback: subtle high-passed (>2.5 kHz) tempo-synced stereo air echo
+                    try:
+                        from scipy.signal import butter, sosfiltfilt
+
+                        a_stems_fb = sources["a"][1]
+                        if a_stems_fb and "vocals" in a_stems_fb:
+                            fb_src = a_stems_fb["vocals"].samples
+                        else:
+                            fb_src = resolve("a", MIX_STEM).samples
+                        beat_s = 60.0 / max(float(bpm_pre), 40.0)
+                        phrase_len = min(
+                            fb_src.shape[1],
+                            int(round(np.clip(beat_s, 0.25, 0.9) * sample_rate)),
+                        )
+                        src_end = min(fb_src.shape[1], max(phrase_len, impact_frame))
+                        src_start = max(0, src_end - phrase_len)
+                        if src_end - src_start > 64:
+                            tail = fb_src[:, src_start:src_end].astype(np.float64, copy=True)
+                            nyq = 0.5 * sample_rate
+                            hp_cut = min(0.92, 2500.0 / nyq)
+                            sos_hp = butter(4, hp_cut, btype="highpass", output="sos")
+                            air = sosfiltfilt(sos_hp, tail, axis=1)
+                            tap_delay = max(1, int(round(0.5 * beat_s * sample_rate)))
+                            total_echo = phrase_len + 3 * tap_delay
+                            echo = np.zeros((2, total_echo), dtype=np.float64)
+                            for tap_idx, (gain_lin, pan_l, pan_r) in enumerate(
+                                ((0.22, 0.9, 0.45), (0.14, 0.45, 0.9), (0.08, 0.7, 0.7))
+                            ):
+                                pos = tap_idx * tap_delay
+                                echo[0, pos : pos + phrase_len] += air[0] * (gain_lin * pan_l)
+                                echo[1, pos : pos + phrase_len] += air[1] * (gain_lin * pan_r)
+                            echo = _declick(echo.astype(np.float32), sample_rate)
+                            echo_avail = min(echo.shape[1], total_frames - impact_frame)
+                            if echo_avail > 0 and impact_frame >= 0:
+                                output[:, impact_frame : impact_frame + echo_avail] += echo[:, :echo_avail]
+                                add_unique_note(
+                                    notes,
+                                    "Added high-band (>2.5 kHz) stereo air echo fallback: Song B low end is occupied.",
+                                )
+                    except Exception:
+                        pass
             except Exception:
                 pass
 
@@ -863,7 +951,7 @@ def render_plan(
                 gain[-edge:] = 1.0 - (1.0 - gain[-edge:]) * ramp[::-1]
             region *= gain
             # Safety clamp for the few samples inside the edge ramps.
-            np.clip(region, -cfg.render.peak_ceiling, cfg.render.peak_ceiling, out=region)
+            np.clip(region, -ceiling, ceiling, out=region)
             applied_window_gain_db = float(20.0 * np.log10(gain.min()))
             add_unique_note(
                 notes,
