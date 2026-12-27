@@ -222,6 +222,7 @@ class MashupDecision:
     enabled: bool
     pitch_shift_semitones: float
     reason: str
+    pitch_target: str = "none"  # "none", "instrumental_b", or "vocal_a"
 
 
 def shortest_semitone_delta(root_pc_a: int, root_pc_b: int) -> int:
@@ -267,10 +268,21 @@ def evaluate_mashup_gate(
                 f"Fallback: key gap ({semi:+d} st) exceeds +-{max_semitones} st natural vocal range.",
             )
 
+    if abs(semi) == 0:
+        pitch_target = "none"
+        pitch_note = "no pitch shift needed"
+    elif abs(semi) == 1:
+        pitch_target = "instrumental_b"
+        pitch_note = f"instrumental-first pitch-lock (Song B {-semi:+d} st, vocal untouched)"
+    else:
+        pitch_target = "vocal_a"
+        pitch_note = f"formant-preserving vocal pitch-lock ({semi:+d} st)"
+
     return MashupDecision(
         True,
         float(semi),
-        f"Engaged Song C Mashup Mode (vocal pitch-lock {semi:+d} st, warp {warp_ratio_b:.3f}).",
+        f"Engaged Song C Mashup Mode ({pitch_note}, warp {warp_ratio_b:.3f}).",
+        pitch_target=pitch_target,
     )
 
 

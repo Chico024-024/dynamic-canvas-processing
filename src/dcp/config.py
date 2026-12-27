@@ -92,6 +92,11 @@ class DCPFeatureConfig:
     enable_master_glue: bool = True
     enable_tempo_lock: bool = True
     enable_mashup_mode: bool = True
+    enable_formant_preservation: bool = True
+    enable_vocal_rider: bool = True
+    enable_tail_catch: bool = True
+    enable_hook_tease: bool = True
+    enable_shared_kick_glue: bool = True
     effect_edge_crossfade_ms: float = 6.0
     riser_level_db: float = -8.0
     crash_level_db: float = -6.0

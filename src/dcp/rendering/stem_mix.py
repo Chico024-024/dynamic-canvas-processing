@@ -77,15 +77,96 @@ def _blend_effect_edges(
     return blended
 
 
+def _apply_cepstral_formant_transfer(
+    orig_audio: np.ndarray,
+    shifted_audio: np.ndarray,
+    sr: int,
+    *,
+    lifter_ms: float = 1.6,
+    max_ratio_db: float = 12.0,
+) -> np.ndarray:
+    """Transfer the smoothed spectral (formant) envelope of `orig_audio` onto `shifted_audio`.
+
+    Uses real-cepstrum liftering of STFT log-magnitudes so pitch harmonics move while
+    the singer's vocal tract formants stay anchored to the original timbre.
+    """
+    n_src = min(orig_audio.shape[1], shifted_audio.shape[1])
+    if n_src < 256:
+        return shifted_audio
+
+    from scipy import signal
+
+    n_fft = max(128, min(2048, (n_src // 2) * 2))
+    hop = max(32, n_fft // 4)
+    win = np.hanning(n_fft).astype(np.float64)
+
+    # Low-quefrency raised-cosine lifter separates formant envelope (<~1.6 ms) from pitch ripples.
+    q_keep = max(4, min(n_fft // 6, int(round(lifter_ms * 0.001 * sr))))
+    q_end = min(n_fft // 2, max(q_keep + 2, int(round(1.5 * q_keep))))
+    lifter = np.zeros(n_fft, dtype=np.float64)
+    lifter[:q_keep] = 1.0
+    taper_len = q_end - q_keep
+    if taper_len > 0:
+        taper = 0.5 * (1.0 + np.cos(np.pi * np.arange(taper_len, dtype=np.float64) / taper_len))
+        lifter[q_keep:q_end] = taper
+    for k in range(1, n_fft // 2):
+        lifter[n_fft - k] = lifter[k]
+
+    max_lin = float(10.0 ** (abs(max_ratio_db) / 20.0))
+    min_lin = 1.0 / max_lin
+    out = np.empty_like(shifted_audio, dtype=np.float64)
+
+    for ch in range(shifted_audio.shape[0]):
+        orig_ch = orig_audio[ch, :n_src].astype(np.float64, copy=False)
+        shift_ch = shifted_audio[ch, :n_src].astype(np.float64, copy=False)
+        _, _, Z_orig = signal.stft(orig_ch, nperseg=n_fft, noverlap=n_fft - hop, window=win, boundary="zeros")
+        _, _, Z_shift = signal.stft(shift_ch, nperseg=n_fft, noverlap=n_fft - hop, window=win, boundary="zeros")
+
+        n_frames = min(Z_orig.shape[1], Z_shift.shape[1])
+        M_orig = np.abs(Z_orig[:, :n_frames])
+        M_shift = np.abs(Z_shift[:, :n_frames])
+        P_shift = np.angle(Z_shift[:, :n_frames])
+
+        log_orig = np.log(np.maximum(M_orig, 1e-7))
+        log_shift = np.log(np.maximum(M_shift, 1e-7))
+        ceps_orig = np.fft.irfft(log_orig, n=n_fft, axis=0)
+        ceps_shift = np.fft.irfft(log_shift, n=n_fft, axis=0)
+
+        env_orig = np.exp(np.fft.rfft(ceps_orig * lifter[:, np.newaxis], n=n_fft, axis=0).real)
+        env_shift = np.exp(np.fft.rfft(ceps_shift * lifter[:, np.newaxis], n=n_fft, axis=0).real)
+
+        raw_ratio = env_orig / np.maximum(env_shift, 1e-6)
+        ratio = np.clip(raw_ratio, min_lin, max_lin)
+        # Softly relax toward unity on near-silent frames to avoid lifting noise floors.
+        active = np.clip((env_shift - 1e-4) / 1e-3, 0.0, 1.0)
+        ratio = 1.0 + (ratio - 1.0) * active
+
+        Z_out = Z_shift.copy()
+        Z_out[:, :n_frames] = (M_shift * ratio) * np.exp(1j * P_shift)
+        _, recon = signal.istft(Z_out, nperseg=n_fft, noverlap=n_fft - hop, window=win, boundary=True)
+        if recon.size >= n_src:
+            out[ch, :n_src] = recon[:n_src]
+        else:
+            out[ch, :recon.size] = recon
+            out[ch, recon.size:n_src] = 0.0
+
+    if out.shape[1] > n_src:
+        out[:, n_src:] = shifted_audio[:, n_src:]
+    return out.astype(shifted_audio.dtype, copy=False)
+
+
 def _pitch_shift_vocal_semitones(
     audio: np.ndarray,
     sr: int,
     semitones: float,
+    *,
+    preserve_formants: bool = True,
 ) -> np.ndarray:
     """Pitch-shift a short vocal window by up to +-2 semitones without changing length.
 
-    Uses the existing phase vocoder to time-stretch by 2^(semitones/12), then
-    performs zero-padded FFT sinc resampling back to the exact original length.
+    Uses the existing phase vocoder to time-stretch by 2^(semitones/12), performs
+    zero-padded FFT sinc resampling back to the exact original length, and optionally
+    applies cepstral spectral-envelope formant transfer to retain natural vocal timbre.
     """
     semi = float(np.clip(semitones, -2.0, 2.0))
     n_src = audio.shape[1]
@@ -122,7 +203,74 @@ def _pitch_shift_vocal_semitones(
     shifted = resampled[:, pad_out : pad_out + n_src]
     if shifted.shape[1] < n_src:
         shifted = np.pad(shifted, ((0, 0), (0, n_src - shifted.shape[1])))
+    if preserve_formants:
+        shifted = _apply_cepstral_formant_transfer(audio, shifted, sr)
     return shifted.astype(audio.dtype, copy=False)
+
+
+def _pitch_shift_instrumental_hold_and_glide(
+    audio: np.ndarray,
+    sr: int,
+    semitones: float,
+    hold_end_idx: int,
+    glide_end_idx: int,
+) -> np.ndarray:
+    """Pitch-shift `audio` by `semitones` up to `hold_end_idx`, then glide to 0 st by `glide_end_idx`.
+
+    Pre-warps the phase-vocoder time axis by the integral of the instantaneous pitch ratio
+    curve `r(t) = 2^(semi(t)/12)`, then reads back through 2x FFT-oversampled interpolation
+    so pitch returns smoothly to 0 semitones with zero timing drift and zero beating.
+    """
+    semi = float(np.clip(semitones, -2.0, 2.0))
+    n_seg = audio.shape[1]
+    if abs(semi) < 0.05 or n_seg < 256:
+        return audio
+
+    from scipy.signal import resample
+
+    h_end = max(0, min(n_seg, int(hold_end_idx)))
+    g_end = max(h_end, min(n_seg, int(glide_end_idx)))
+    semi_curve = np.zeros(n_seg, dtype=np.float64)
+    semi_curve[:h_end] = semi
+    glide_len = g_end - h_end
+    if glide_len > 1:
+        u = np.linspace(0.0, 1.0, glide_len, dtype=np.float64)
+        semi_curve[h_end:g_end] = semi * 0.5 * (1.0 + np.cos(np.pi * u))
+
+    r_curve = np.power(2.0, semi_curve / 12.0)
+    s_grid = np.empty(n_seg, dtype=np.float64)
+    s_grid[0] = 0.0
+    if n_seg > 1:
+        np.cumsum(r_curve[:-1], out=s_grid[1:])
+    total_int_len = max(64, int(np.ceil(s_grid[-1])) + 2)
+
+    fft_size = max(128, min(2048, (n_seg // 2) * 2))
+    hop = max(32, fft_size // 4)
+    n_out_frames = max(2, int(np.ceil(total_int_len / hop)) + 2)
+    out_sample_pos = np.arange(n_out_frames, dtype=np.float64) * hop
+    src_sample_pos = np.interp(out_sample_pos, s_grid, np.arange(n_seg, dtype=np.float64))
+    src_steps = src_sample_pos / hop
+
+    stretched = time_stretch_phase_vocoder_numpy(
+        audio.astype(np.float32, copy=False),
+        float(np.mean(r_curve)),
+        n_fft=fft_size,
+        hop_length=hop,
+        source_time_steps_frames=src_steps,
+    )
+    if stretched.shape[1] < total_int_len:
+        stretched = np.pad(stretched, ((0, 0), (0, total_int_len - stretched.shape[1])))
+    else:
+        stretched = stretched[:, :total_int_len]
+
+    # 2x FFT oversampling + linear interpolation avoids aliasing & wrap-around artifacts.
+    stretched_2x = resample(stretched.astype(np.float64), total_int_len * 2, axis=1)
+    coord_2x = np.clip(s_grid * 2.0, 0.0, float(stretched_2x.shape[1] - 1))
+    grid_idx = np.arange(stretched_2x.shape[1], dtype=np.float64)
+    out = np.empty((audio.shape[0], n_seg), dtype=np.float64)
+    for ch in range(audio.shape[0]):
+        out[ch] = np.interp(coord_2x, grid_idx, stretched_2x[ch])
+    return out.astype(audio.dtype, copy=False)
 
 
 def _find_loudest_phrase_window(
@@ -271,6 +419,354 @@ def _apply_dj_breath_pocket(
 
     buf[:, s:e] = seg * (1.0 - wet_w[np.newaxis, :]) + hp_seg * wet_w[np.newaxis, :]
     return True
+
+
+def _sliding_rms(audio: np.ndarray, win_samples: int) -> np.ndarray:
+    """Fast O(N) centered sliding RMS envelope over stereo/mono `audio`."""
+    seg = audio.astype(np.float64, copy=False)
+    energy = np.mean(seg * seg, axis=0)
+    n = energy.size
+    if n == 0:
+        return np.zeros(0, dtype=np.float64)
+    w = max(1, min(int(win_samples), n))
+    half_l = w // 2
+    half_r = w - half_l
+    padded = np.pad(energy, (half_l, half_r), mode="edge")
+    cs = np.empty(padded.size + 1, dtype=np.float64)
+    cs[0] = 0.0
+    np.cumsum(padded, out=cs[1:])
+    mean_sq = (cs[w : w + n] - cs[:n]) / float(w)
+    return np.sqrt(np.maximum(mean_sq, 0.0))
+
+
+def _compute_vocal_rider_env(
+    a_voc_seg: np.ndarray,
+    b_bed_seg: np.ndarray,
+    sr: int,
+    *,
+    target_margin_db: float = 2.5,
+    min_db: float = -4.0,
+    max_db: float = 6.0,
+    rms_win_s: float = 0.150,
+) -> np.ndarray | None:
+    """Return bounded linear gain curve riding Song A vocals ~2.5 dB above Song B's bed."""
+    seg_len = min(a_voc_seg.shape[1], b_bed_seg.shape[1])
+    if seg_len <= 64:
+        return None
+
+    win = max(16, int(round(rms_win_s * sr)))
+    rms_a = _sliding_rms(a_voc_seg[:, :seg_len], win)
+    rms_b = _sliding_rms(b_bed_seg[:, :seg_len], win)
+    if float(np.max(rms_a)) < 0.010 or float(np.max(rms_b)) < 0.002:
+        return None
+
+    # Only ride active vocal syllables; relax smoothly back to 0 dB during pauses so bleed isn't boosted.
+    activity = np.clip((rms_a - 0.010) / 0.030, 0.0, 1.0)
+    bed_present = (rms_b > 0.002).astype(np.float64)
+    desired_db = 20.0 * np.log10((rms_b + 1e-6) / (rms_a + 1e-6)) + float(target_margin_db)
+    raw_db = np.clip(desired_db, float(min_db), float(max_db)) * activity * bed_present
+
+    # Smooth the gain curve over ~150 ms so syllables transition transparently without zipper noise.
+    smooth_w = max(8, min(seg_len, int(round(rms_win_s * sr))))
+    half_l = smooth_w // 2
+    half_r = smooth_w - half_l
+    pad_db = np.pad(raw_db, (half_l, half_r), mode="edge")
+    cs = np.empty(pad_db.size + 1, dtype=np.float64)
+    cs[0] = 0.0
+    np.cumsum(pad_db, out=cs[1:])
+    rider_db = (cs[smooth_w : smooth_w + seg_len] - cs[:seg_len]) / float(smooth_w)
+
+    # Raised-cosine edge taper so entering/exiting the bridge window cannot click.
+    edge = min(int(round(0.025 * sr)), seg_len // 3)
+    if edge >= 4:
+        ramp = 0.5 * (1.0 - np.cos(np.pi * np.arange(edge, dtype=np.float64) / edge))
+        rider_db[:edge] *= ramp
+        rider_db[-edge:] *= ramp[::-1]
+
+    if float(np.max(np.abs(rider_db))) < 0.05:
+        return None
+    return np.power(10.0, rider_db / 20.0)
+
+
+def _find_final_vocal_peak_frame(
+    voc_audio: np.ndarray,
+    search_start_f: int,
+    search_end_f: int,
+    sr: int,
+) -> int | None:
+    """Return absolute sample index of the final prominent vocal energy peak in window."""
+    n_total = voc_audio.shape[1]
+    s = max(0, min(n_total, int(search_start_f)))
+    e = max(s, min(n_total, int(search_end_f)))
+    if e - s < 64:
+        return None
+
+    env_win = max(16, int(round(0.025 * sr)))
+    env = _sliding_rms(voc_audio[:, s:e], env_win)
+    max_rms = float(np.max(env))
+    if max_rms < 0.015:
+        return None
+
+    # Downsample to ~10 ms hops to locate the final local energy peak robustly.
+    hop = max(1, int(round(0.010 * sr)))
+    env_ds = env[::hop]
+    threshold = 0.35 * max_rms
+    if env_ds.size >= 3:
+        peaks = [
+            i
+            for i in range(1, env_ds.size - 1)
+            if env_ds[i] >= threshold and env_ds[i] >= env_ds[i - 1] and env_ds[i] >= env_ds[i + 1]
+        ]
+        if peaks:
+            return s + int(peaks[-1] * hop)
+    return s + int(np.argmax(env))
+
+
+def _generate_last_syllable_tail_catch(
+    voc_audio: np.ndarray,
+    peak_frame: int,
+    sr: int,
+    bpm: float,
+    channels: int,
+    *,
+    enable_fdn: bool = True,
+) -> tuple[np.ndarray, int] | None:
+    """Build a 1.5-beat FDN reverb + band-passed delay throw starting on the final vocal syllable."""
+    from scipy.signal import butter, sosfiltfilt
+
+    beat_s = 60.0 / max(float(bpm), 40.0)
+    pre_f = int(round(np.clip(0.30 * beat_s, 0.08, 0.30) * sr))
+    post_f = int(round(np.clip(0.15 * beat_s, 0.04, 0.15) * sr))
+    syl_s = max(0, int(peak_frame) - pre_f)
+    syl_e = min(voc_audio.shape[1], int(peak_frame) + post_f)
+    if syl_e - syl_s < 64:
+        return None
+
+    syllable = _declick(
+        voc_audio[:, syl_s:syl_e].astype(np.float32, copy=True),
+        sr,
+        fade_in_s=0.012,
+        fade_out_s=0.030,
+    )
+    tail_len = max(128, int(round(1.5 * beat_s * sr)))
+    total_len = syllable.shape[1] + tail_len
+    padded = np.concatenate(
+        [syllable, np.zeros((syllable.shape[0], tail_len), dtype=np.float32)],
+        axis=1,
+    )
+    throw = np.zeros((channels, total_len), dtype=np.float64)
+
+    # 1. Lush FDN reverb bloom across 1.5 beats
+    if enable_fdn:
+        try:
+            rev = process_fdn_freeze_numpy(
+                padded,
+                sr=sr,
+                freeze_start_sample=None,
+                freeze_end_sample=None,
+                feedback_gain=0.80,
+                wet_mix=0.50,
+                dry_mix=0.0,
+            ).astype(np.float64)
+            throw += rev[:channels, :total_len]
+        except Exception:
+            pass
+
+    # 2. Band-passed (400-4000 Hz) constant-power tempo-synced delay throw
+    nyq = 0.5 * sr
+    lo = 400.0 / nyq
+    hi = min(0.95, 4000.0 / nyq)
+    if 0.0 < lo < hi:
+        mono_syl = np.mean(syllable.astype(np.float64, copy=False), axis=0, keepdims=True)
+        sos_bp = butter(2, [lo, hi], btype="bandpass", output="sos")
+        bp_mono = sosfiltfilt(sos_bp, mono_syl, axis=1)[0]
+        tap_delay = max(1, int(round(0.5 * beat_s * sr)))
+        syl_len = bp_mono.size
+        taps = (
+            (0.32, 0.18 * np.pi),
+            (0.20, 0.32 * np.pi),
+            (0.11, 0.25 * np.pi),
+        )
+        for tap_idx, (gain_lin, theta) in enumerate(taps):
+            pos = (tap_idx + 1) * tap_delay
+            avail = min(syl_len, total_len - pos)
+            if avail <= 0:
+                break
+            if channels == 2:
+                throw[0, pos : pos + avail] += bp_mono[:avail] * (gain_lin * float(np.cos(theta)))
+                throw[1, pos : pos + avail] += bp_mono[:avail] * (gain_lin * float(np.sin(theta)))
+            else:
+                throw[:, pos : pos + avail] += bp_mono[:avail] * gain_lin
+
+    # Smooth cosine fade-out across final 25% so the throw melts cleanly across Song B's drop.
+    fade_n = min(total_len // 2, max(16, int(round(0.25 * total_len))))
+    throw[:, -fade_n:] *= 0.5 * (1.0 + np.cos(np.pi * np.arange(fade_n, dtype=np.float64) / fade_n))
+    return _declick(throw, sr, fade_in_s=0.008, fade_out_s=0.025), syl_s
+
+
+def _find_highest_transient_phrase(
+    audio: np.ndarray,
+    start_f: int,
+    end_f: int,
+    phrase_len: int,
+    sr: int,
+) -> tuple[int, int] | None:
+    """Return [s, e] of the highest-transient 1-beat phrase inside [start_f, end_f]."""
+    n_total = audio.shape[1]
+    s = max(0, min(n_total, int(start_f)))
+    e = max(s, min(n_total, int(end_f)))
+    p_len = max(64, int(phrase_len))
+    if e - s <= p_len:
+        if e - s < 64:
+            return None
+        rms = float(np.sqrt(np.mean(audio[:, s:e].astype(np.float64) ** 2)))
+        return (s, e) if rms >= 0.010 else None
+
+    hop = max(16, int(round(0.010 * sr)))
+    mono = np.mean(audio[:, s:e].astype(np.float64, copy=False), axis=0)
+    n_frames = mono.size // hop
+    if n_frames < 2:
+        return None
+    frames = mono[: n_frames * hop].reshape(n_frames, hop)
+    env = np.sqrt(np.mean(frames * frames, axis=1))
+    flux = np.zeros_like(env)
+    flux[1:] = np.maximum(0.0, env[1:] - env[:-1])
+
+    w_frames = max(1, min(n_frames, p_len // hop))
+    cs_flux = np.empty(n_frames + 1, dtype=np.float64)
+    cs_flux[0] = 0.0
+    np.cumsum(flux, out=cs_flux[1:])
+    cs_sq = np.empty(n_frames + 1, dtype=np.float64)
+    cs_sq[0] = 0.0
+    np.cumsum(env * env, out=cs_sq[1:])
+
+    win_flux = (cs_flux[w_frames:] - cs_flux[:-w_frames]) / float(w_frames)
+    win_rms = np.sqrt(np.maximum(0.0, (cs_sq[w_frames:] - cs_sq[:-w_frames]) / float(w_frames)))
+    scores = win_flux * win_rms
+    scores[win_rms < 0.010] = -1.0
+    best = int(np.argmax(scores))
+    if scores[best] < 0.0:
+        return None
+    ps = s + best * hop
+    pe = min(e, ps + p_len)
+    return (ps, pe) if pe - ps >= 64 else None
+
+
+def _build_hook_tease_calls(
+    b_other: np.ndarray | None,
+    b_vocals: np.ndarray | None,
+    cue_f_b: int,
+    search_end_f: int,
+    sr: int,
+    bpm_pre: float,
+    bpm_post: float,
+    win_s: int,
+    intro_frame: int,
+) -> list[tuple[np.ndarray, int]]:
+    """Build two subtle off-beat band-passed (450-3500 Hz) Song B hook tease calls (-11 dB, -8 dB)."""
+    from scipy.signal import butter, sosfiltfilt
+
+    beat_pre_s = 60.0 / max(float(bpm_pre), 40.0)
+    beat_post_s = 60.0 / max(float(bpm_post), 40.0)
+    extract_len = max(64, int(round(beat_post_s * sr)))
+    max_call_len = max(64, int(round(beat_pre_s * sr)))
+
+    chosen: np.ndarray | None = None
+    for candidate in (b_other, b_vocals):
+        if candidate is None or candidate.shape[1] < 64:
+            continue
+        loc = _find_highest_transient_phrase(candidate, cue_f_b, search_end_f, extract_len, sr)
+        if loc is not None:
+            seg = candidate[:, loc[0] : loc[1]].astype(np.float64, copy=True)
+            if seg.shape[1] > max_call_len:
+                seg = seg[:, :max_call_len]
+            if float(np.sqrt(np.mean(seg * seg))) >= 0.015 or candidate is b_vocals:
+                chosen = seg
+                break
+    if chosen is None or chosen.shape[1] < 64:
+        return []
+
+    nyq = 0.5 * sr
+    lo = 450.0 / nyq
+    hi = min(0.95, 3500.0 / nyq)
+    if not (0.0 < lo < hi):
+        return []
+    sos_bp = butter(3, [lo, hi], btype="bandpass", output="sos")
+    filtered = sosfiltfilt(sos_bp, chosen, axis=1)
+
+    peak = float(np.max(np.abs(filtered)))
+    if peak < 1e-6:
+        return []
+    # Normalize gently toward 0.7 peak with max +6 dB makeup so quiet riffs stay audible without lifting noise.
+    norm_gain = min(2.0, 0.7 / peak)
+    phrase = _declick((filtered * norm_gain).astype(np.float32), sr, fade_in_s=0.010, fade_out_s=0.025)
+    p_len = phrase.shape[1]
+
+    avail_intro = intro_frame - win_s
+    if avail_intro <= p_len + 64:
+        return []
+
+    # Two off-beat calls during the 2 bars right before t_intro_s ("&" of beat 2, "&" of beat 3).
+    pos_1 = intro_frame - int(round(6.5 * beat_pre_s * sr))
+    pos_2 = intro_frame - int(round(2.5 * beat_pre_s * sr))
+    max_pos = intro_frame - p_len
+    if pos_1 < win_s:
+        pos_1 = win_s + int(round(0.25 * (max_pos - win_s)))
+    if pos_2 < pos_1 + p_len or pos_2 > max_pos:
+        pos_2 = win_s + int(round(0.65 * (max_pos - win_s)))
+
+    calls: list[tuple[np.ndarray, int]] = []
+    for db, pos in ((-11.0, pos_1), (-8.0, pos_2)):
+        pos_c = max(win_s, min(max_pos, int(pos)))
+        calls.append((phrase * float(10.0 ** (db / 20.0)), pos_c))
+    return calls
+
+
+def _compute_shared_kick_duck_env(
+    b_drums_seg: np.ndarray,
+    sr: int,
+    bpm: float,
+    *,
+    max_duck_db: float = 2.0,
+    release_beat_fraction: float = 0.25,
+) -> np.ndarray | None:
+    """Compute a shared subtle kick-keyed sidechain gain envelope (1.5-2.5 dB dip, <150 Hz key)."""
+    seg_len = b_drums_seg.shape[1]
+    if seg_len <= 64:
+        return None
+
+    from scipy import signal
+
+    nyq = 0.5 * sr
+    sos_lp = signal.butter(2, min(150.0, 0.45 * sr) / nyq, btype="lowpass", output="sos")
+    kick_key = signal.sosfilt(sos_lp, b_drums_seg.astype(np.float64), axis=1).astype(np.float32)
+    if float(np.max(np.abs(kick_key))) < 0.01:
+        return None
+
+    probe = np.ones((2, seg_len), dtype=np.float32)
+    raw_gain = process_sidechain_compressor_numpy(
+        probe,
+        kick_key,
+        sr=sr,
+        bpm=bpm,
+        attack_ms=2.0,
+        release_beat_fraction=release_beat_fraction,
+        threshold_db=-18.0,
+        ratio=2.5,
+    )[0].astype(np.float64)
+
+    gr_db = 20.0 * np.log10(np.maximum(raw_gain, 1e-6))
+    capped_db = np.clip(gr_db, -min(2.5, abs(float(max_duck_db))), 0.0)
+    # Taper smoothly at segment boundaries so both tracks enter/exit the glue pulse cleanly.
+    edge = min(int(round(0.015 * sr)), seg_len // 3)
+    if edge >= 4:
+        ramp = 0.5 * (1.0 - np.cos(np.pi * np.arange(edge, dtype=np.float64) / edge))
+        capped_db[:edge] *= ramp
+        capped_db[-edge:] *= ramp[::-1]
+
+    if float(np.min(capped_db)) > -0.05:
+        return None
+    return np.power(10.0, capped_db / 20.0)
 
 
 def apply_effect_spec_to_stem(
@@ -560,6 +1056,11 @@ def render_plan(
     enable_master_glue = _feat_bool("enable_master_glue")
     enable_tempo_lock = _feat_bool("enable_tempo_lock")
     enable_mashup_mode = _feat_bool("enable_mashup_mode", True)
+    enable_formant_preservation = _feat_bool("enable_formant_preservation", True)
+    enable_vocal_rider = _feat_bool("enable_vocal_rider", True)
+    enable_tail_catch = _feat_bool("enable_tail_catch", True)
+    enable_hook_tease = _feat_bool("enable_hook_tease", True)
+    enable_shared_kick_glue = _feat_bool("enable_shared_kick_glue", True)
     edge_xfade_ms = _feat_float("effect_edge_crossfade_ms", 6.0)
 
     is_dsp_tier = False
@@ -585,6 +1086,18 @@ def render_plan(
         and "drums" in stems_b
     )
     mashup_pitch_semitones = float(plan.metadata.get("mashup_pitch_shift_semitones", 0.0) or 0.0)
+    raw_pitch_target = str(plan.metadata.get("mashup_pitch_target", "auto") or "auto").lower()
+    if abs(mashup_pitch_semitones) < 0.05:
+        mashup_pitch_target = "none"
+    elif raw_pitch_target in ("instrumental_b", "vocal_a"):
+        mashup_pitch_target = raw_pitch_target
+    elif abs(mashup_pitch_semitones) <= 1.05 and stems_b is not None and (
+        "other" in stems_b or "bass" in stems_b
+    ):
+        # Instrumental-first: for +-1 st gaps shift Song B harmonic stems so the vocal stays untouched.
+        mashup_pitch_target = "instrumental_b"
+    else:
+        mashup_pitch_target = "vocal_a"
 
     bpm_pre = float(
         plan.metadata.get("grid_bpm_pre", plan.metadata.get("master_bpm", plan.metadata.get("tempo_a", 126.0)))
@@ -598,8 +1111,15 @@ def render_plan(
     t_impact_rel = float(plan.metadata.get("t_impact_s", plan.duration_s * (2.0 / 3.0)))
     t_intro_rel = float(plan.metadata.get("t_intro_s", t_impact_rel * 0.5))
     beat_pre_s = 60.0 / max(bpm_pre, 40.0)
+    beat_post_s = 60.0 / max(bpm_post, 40.0)
     default_breath_s = max(t_intro_rel, t_impact_rel - min(0.32, 0.5 * beat_pre_s))
     t_breath_rel = float(plan.metadata.get("t_breath_s", default_breath_s))
+    throw_tails: list[tuple[np.ndarray, int]] = []
+    mashup_voc_a_processed: np.ndarray | None = None
+    shared_kick_env: np.ndarray | None = None
+    shared_kick_env_computed = False
+    mashup_b_bed: np.ndarray | None = None
+    mashup_b_bed_computed = False
 
     def resolve(source: str, stem: str) -> AudioBuffer:
         key = (source, stem)
@@ -701,34 +1221,81 @@ def render_plan(
         offset_frames = int(round(offset_s * sample_rate))
         transition_start_in_audio_s = plan.start_time_s - offset_s
 
-        # Mashup pitch-lock: retune Song A's vocal window (<= +-2 semitones) to match Song B's key.
-        if (
-            mashup_active
-            and str(automation.source).lower() == "a"
-            and str(automation.stem).lower() == "vocals"
-            and 0.05 <= abs(mashup_pitch_semitones) <= 2.0
-        ):
-            try:
-                p_start = max(0, int(round((transition_start_in_audio_s + t_intro_rel) * sample_rate)))
-                p_end = min(audio_to_process.shape[1], int(round((transition_start_in_audio_s + t_impact_rel) * sample_rate)))
-                if p_end - p_start >= 256:
-                    audio_to_process = audio_to_process.copy()
-                    dry_voc = audio_to_process[:, p_start:p_end]
-                    shifted_voc = _pitch_shift_vocal_semitones(dry_voc, sample_rate, mashup_pitch_semitones)
-                    audio_to_process[:, p_start:p_end] = _blend_effect_edges(
-                        dry_voc,
-                        shifted_voc,
-                        sample_rate,
-                        at_start=(p_start > 0),
-                        at_end=(p_end < audio_to_process.shape[1]),
-                        crossfade_ms=15.0,
+        # Upgrade 1: Instrumental-first pitch-lock (+-1 st shifts Song B other/bass with 2-beat glide
+        # back to 0 st at impact_frame, leaving vocals untouched) + formant-preserving vocal shift.
+        if mashup_active and mashup_pitch_target == "vocal_a":
+            if (
+                str(automation.source).lower() == "a"
+                and str(automation.stem).lower() == "vocals"
+                and 0.05 <= abs(mashup_pitch_semitones) <= 2.0
+            ):
+                try:
+                    p_start = max(0, int(round((transition_start_in_audio_s + t_intro_rel) * sample_rate)))
+                    p_end = min(audio_to_process.shape[1], int(round((transition_start_in_audio_s + t_impact_rel) * sample_rate)))
+                    if p_end - p_start >= 256:
+                        audio_to_process = audio_to_process.copy()
+                        dry_voc = audio_to_process[:, p_start:p_end]
+                        shifted_voc = _pitch_shift_vocal_semitones(
+                            dry_voc,
+                            sample_rate,
+                            mashup_pitch_semitones,
+                            preserve_formants=enable_formant_preservation,
+                        )
+                        audio_to_process[:, p_start:p_end] = _blend_effect_edges(
+                            dry_voc,
+                            shifted_voc,
+                            sample_rate,
+                            at_start=(p_start > 0),
+                            at_end=(p_end < audio_to_process.shape[1]),
+                            crossfade_ms=15.0,
+                        )
+                        fp_tag = "formant-preserving " if enable_formant_preservation else ""
+                        add_unique_note(
+                            notes,
+                            f"Song C Mashup: {fp_tag}pitch-locked Song A vocals by {mashup_pitch_semitones:+.2f} semitones into Song B key.",
+                        )
+                except Exception:
+                    pass
+        elif mashup_active and mashup_pitch_target == "instrumental_b":
+            if (
+                str(automation.source).lower() == "b"
+                and str(automation.stem).lower() in ("other", "bass")
+                and 0.05 <= abs(mashup_pitch_semitones) <= 2.0
+            ):
+                try:
+                    shift_b = -float(mashup_pitch_semitones)
+                    p_start = max(0, int(round(transition_start_in_audio_s * sample_rate)))
+                    hold_abs = int(round((transition_start_in_audio_s + t_impact_rel) * sample_rate))
+                    glide_abs = int(
+                        round((transition_start_in_audio_s + t_impact_rel + 2.0 * beat_post_s) * sample_rate)
                     )
-                    add_unique_note(
-                        notes,
-                        f"Song C Mashup: pitch-locked Song A vocals by {mashup_pitch_semitones:+.2f} semitones into Song B key.",
-                    )
-            except Exception:
-                pass
+                    max_end = min(audio_to_process.shape[1], int(round((transition_start_in_audio_s + plan.duration_s) * sample_rate)))
+                    p_end = min(max_end, max(hold_abs, glide_abs))
+                    if p_end - p_start >= 256 and hold_abs > p_start:
+                        audio_to_process = audio_to_process.copy()
+                        dry_inst = audio_to_process[:, p_start:p_end]
+                        shifted_inst = _pitch_shift_instrumental_hold_and_glide(
+                            dry_inst,
+                            sample_rate,
+                            shift_b,
+                            hold_end_idx=hold_abs - p_start,
+                            glide_end_idx=p_end - p_start,
+                        )
+                        audio_to_process[:, p_start:p_end] = _blend_effect_edges(
+                            dry_inst,
+                            shifted_inst,
+                            sample_rate,
+                            at_start=(p_start > 0),
+                            at_end=(p_end < audio_to_process.shape[1]),
+                            crossfade_ms=15.0,
+                        )
+                        add_unique_note(
+                            notes,
+                            f"Song C Mashup: instrumental-first pitch-lock shifted Song B '{automation.stem}' "
+                            f"by {shift_b:+.2f} semitones with 2-beat glide to 0 st at drop (vocals untouched).",
+                        )
+                except Exception:
+                    pass
 
         key_audio_samples = None
         has_duck = enable_sidechain_duck and any(
@@ -928,6 +1495,111 @@ def render_plan(
             except Exception:
                 pass
 
+        # Upgrade 2: Syllable-by-syllable auto-leveling vocal rider inside [t_intro_rel, t_breath_rel].
+        if (
+            mashup_active
+            and enable_vocal_rider
+            and str(automation.source).lower() == "a"
+            and str(automation.stem).lower() == "vocals"
+            and sources["b"][1]
+        ):
+            try:
+                r_start_a = max(0, int(round((transition_start_in_audio_s + t_intro_rel) * sample_rate)))
+                r_end_a = min(available, int(round((transition_start_in_audio_s + t_breath_rel) * sample_rate)))
+                r_len = r_end_a - r_start_a
+                if r_len > 64:
+                    if not mashup_b_bed_computed:
+                        mashup_b_bed_computed = True
+                        cue_f_b = int(round(cue_offset_b_s * sample_rate))
+                        bed_s = cue_f_b + int(round(t_intro_rel * sample_rate))
+                        bed_e = bed_s + r_len
+                        comp_db_bed = float(plan.metadata.get("loudness_compensation_db", 0.0) or 0.0)
+                        comp_lin_bed = float(10.0 ** (comp_db_bed / 20.0)) if abs(comp_db_bed) > 0.01 else 1.0
+                        rel_t_bed = np.arange(r_len, dtype=np.float64) / sample_rate + t_intro_rel
+                        bed_acc = np.zeros((song_a.channels, r_len), dtype=np.float64)
+                        for b_au in by_source["b"]:
+                            if b_au.stem in ("drums", "bass", "other"):
+                                b_buf = resolve("b", b_au.stem).samples
+                                b_avail = min(r_len, max(0, b_buf.shape[1] - bed_s))
+                                if b_avail > 0:
+                                    b_gains = interpolate_gain(
+                                        b_au.points,
+                                        rel_t_bed[:b_avail],
+                                        curve=b_au.curve,
+                                        floor_db=cfg.transition.fade_floor_db,
+                                    ) * comp_lin_bed
+                                    bed_acc[:, :b_avail] += b_buf[:, bed_s : bed_s + b_avail] * b_gains[np.newaxis, :]
+                        mashup_b_bed = bed_acc
+                    if mashup_b_bed is not None:
+                        rider_env = _compute_vocal_rider_env(
+                            processed[:, r_start_a:r_end_a],
+                            mashup_b_bed[:, :r_len],
+                            sample_rate,
+                            target_margin_db=2.5,
+                            min_db=-4.0,
+                            max_db=6.0,
+                            rms_win_s=0.150,
+                        )
+                        if rider_env is not None:
+                            processed = processed.copy()
+                            processed[:, r_start_a:r_end_a] = processed[:, r_start_a:r_end_a] * rider_env[np.newaxis, :]
+                            add_unique_note(
+                                notes,
+                                "Song C Mashup: applied auto-leveling vocal rider (-4 to +6 dB, 150 ms RMS) to keep Song A vocal ~2.5 dB above Song B bed.",
+                            )
+            except Exception:
+                pass
+
+        # Upgrade 5: Shared kick-pulse sidechain glue across Song A `vocals` and Song B `other`.
+        if (
+            mashup_active
+            and enable_shared_kick_glue
+            and enable_sidechain_duck
+            and (
+                (str(automation.source).lower() == "a" and str(automation.stem).lower() == "vocals")
+                or (str(automation.source).lower() == "b" and str(automation.stem).lower() == "other")
+            )
+            and sources["b"][1]
+            and "drums" in sources["b"][1]
+        ):
+            try:
+                g_start = max(0, int(round((transition_start_in_audio_s + t_intro_rel) * sample_rate)))
+                g_end = min(available, int(round((transition_start_in_audio_s + t_breath_rel) * sample_rate)))
+                g_len = g_end - g_start
+                if g_len > 64:
+                    if not shared_kick_env_computed:
+                        shared_kick_env_computed = True
+                        b_drums = resolve("b", "drums").samples
+                        cue_f_b = int(round(cue_offset_b_s * sample_rate))
+                        k_start = cue_f_b + int(round(t_intro_rel * sample_rate))
+                        k_end = min(b_drums.shape[1], k_start + g_len)
+                        if k_end - k_start > 64:
+                            shared_kick_env = _compute_shared_kick_duck_env(
+                                b_drums[:, k_start:k_end],
+                                sample_rate,
+                                bpm_pre,
+                                max_duck_db=2.0,
+                            )
+                    if shared_kick_env is not None:
+                        apply_len = min(g_len, shared_kick_env.size)
+                        processed = processed.copy()
+                        processed[:, g_start : g_start + apply_len] *= shared_kick_env[:apply_len][np.newaxis, :]
+                        add_unique_note(
+                            notes,
+                            "Song C Mashup: applied shared <150 Hz kick-pulse sidechain glue (<=2.0 dB) to Song A vocals and Song B 'other'.",
+                        )
+            except Exception:
+                pass
+
+        # Save processed Song A vocal stem (pitch-locked, rider-leveled, kick-glued) for tail catch.
+        if (
+            mashup_active
+            and enable_tail_catch
+            and str(automation.source).lower() == "a"
+            and str(automation.stem).lower() == "vocals"
+        ):
+            mashup_voc_a_processed = processed[:, :available].copy()
+
         if str(automation.source).lower() == "b":
             comp_db = float(plan.metadata.get("loudness_compensation_db", 0.0) or 0.0)
             if abs(comp_db) > 0.01:
@@ -979,6 +1651,70 @@ def render_plan(
                     notes,
                     "Song C Mashup: carved pre-drop DJ breath pocket (280 Hz HPF, -9 dB) before impact downbeat.",
                 )
+
+        # Upgrade 4: Song B Hook Tease — two subtle off-beat calls (-11 dB, -8 dB) before t_intro_s.
+        if mashup_active and enable_hook_tease and sources["b"][1]:
+            try:
+                b_other_arr = resolve("b", "other").samples if "other" in sources["b"][1] else None
+                b_voc_arr = resolve("b", "vocals").samples if "vocals" in sources["b"][1] else None
+                cue_f_b = int(round(cue_offset_b_s * sample_rate))
+                max_ref_len = max(
+                    b_other_arr.shape[1] if b_other_arr is not None else 0,
+                    b_voc_arr.shape[1] if b_voc_arr is not None else 0,
+                )
+                search_end_b = min(
+                    max_ref_len,
+                    cue_f_b + int(round((t_impact_rel + 4.0 * beat_post_s) * sample_rate)),
+                )
+                tease_calls = _build_hook_tease_calls(
+                    b_other_arr,
+                    b_voc_arr,
+                    cue_f_b,
+                    search_end_b,
+                    sample_rate,
+                    bpm_pre,
+                    bpm_post,
+                    win_s,
+                    intro_frame,
+                )
+                if tease_calls:
+                    for call_audio, call_pos in tease_calls:
+                        _add_extra(call_audio, call_pos)
+                    add_unique_note(
+                        notes,
+                        "Song C Mashup: placed two off-beat Song B hook tease calls (450-3500 Hz, -11 dB / -8 dB) before swap.",
+                    )
+            except Exception:
+                pass
+
+        # Upgrade 3: Automatic last-syllable tail catch (1.5-beat FDN reverb + band-passed delay throw).
+        if mashup_active and enable_tail_catch:
+            try:
+                voc_catch_src = (
+                    mashup_voc_a_processed
+                    if mashup_voc_a_processed is not None
+                    else resolve("a", "vocals").samples
+                )
+                search_s = max(intro_frame, breath_frame - int(round(1.5 * beat_pre_s * sample_rate)))
+                peak_f = _find_final_vocal_peak_frame(voc_catch_src, search_s, breath_frame, sample_rate)
+                if peak_f is not None:
+                    caught = _generate_last_syllable_tail_catch(
+                        voc_catch_src,
+                        peak_f,
+                        sample_rate,
+                        bpm_pre,
+                        song_a.channels,
+                        enable_fdn=enable_fdn_freeze,
+                    )
+                    if caught is not None:
+                        throw_audio, throw_start_f = caught
+                        throw_tails.append((throw_audio, throw_start_f))
+                        add_unique_note(
+                            notes,
+                            "Song C Mashup: triggered 1.5-beat last-syllable tail catch (FDN reverb + band-passed delay throw).",
+                        )
+            except Exception:
+                pass
 
         if enable_generative_assets:
             # 1. Reverse Crash Cymbal Swell into impact (scaled dynamically to bpm_pre)
@@ -1081,8 +1817,17 @@ def render_plan(
                         phrase_len = min(raw_voc.shape[1], int(round(max(1.0, 4.0 * beat_pre_s) * sample_rate)))
                         src_s, src_e = _find_loudest_phrase_window(raw_voc, win_s, chop_start_f, phrase_len)
                         vocal_src = raw_voc[:, src_s:src_e]
-                        if 0.05 <= abs(mashup_pitch_semitones) <= 2.0 and vocal_src.shape[1] >= 256:
-                            vocal_src = _pitch_shift_vocal_semitones(vocal_src, sample_rate, mashup_pitch_semitones)
+                        if (
+                            mashup_pitch_target == "vocal_a"
+                            and 0.05 <= abs(mashup_pitch_semitones) <= 2.0
+                            and vocal_src.shape[1] >= 256
+                        ):
+                            vocal_src = _pitch_shift_vocal_semitones(
+                                vocal_src,
+                                sample_rate,
+                                mashup_pitch_semitones,
+                                preserve_formants=enable_formant_preservation,
+                            )
                         chops = generate_vocal_chops(
                             vocal_src, sr=sample_rate, bpm=bpm_pre, duration_s=chop_dur_s, level_db=chop_db - 2.0
                         )
@@ -1203,6 +1948,20 @@ def render_plan(
             in_win_e = min(abs_e, win_e)
             if in_win_e > abs_s:
                 output[:, abs_s:in_win_e] += scaled[:, : in_win_e - abs_s]
+
+    if throw_tails:
+        for throw_audio, offset_f in throw_tails:
+            abs_s = max(win_s, int(offset_f))
+            abs_e = min(extras_end, int(offset_f) + throw_audio.shape[1])
+            if abs_e <= abs_s:
+                continue
+            src_s = abs_s - int(offset_f)
+            src_e = abs_e - int(offset_f)
+            seg_throw = throw_audio[:, src_s:src_e]
+            extras_win[:, abs_s - win_s : abs_e - win_s] += seg_throw
+            in_win_e = min(abs_e, win_e)
+            if in_win_e > abs_s:
+                output[:, abs_s:in_win_e] += seg_throw[:, : in_win_e - abs_s]
 
     # Seam integrity: copy untouched source A before the transition window and
     # untouched source B after the transition window so audio outside the window

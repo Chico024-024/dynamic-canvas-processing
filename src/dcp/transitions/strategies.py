@@ -1466,30 +1466,138 @@ class StudioRemixStrategy:
 
         floor_db = context.config.transition.fade_floor_db
 
-        # Build automations following the adaptive Producer Matrix
-        automations = self._build_studio_remix_automations(
-            context,
-            view_a,
-            view_b,
-            duration,
-            bridge_start_a,
-            launchpad_a,
-            impact_b,
-            breath_start,
-            breath_end,
-            bar_duration_a,
-            bar_duration_b,
-            floor_db,
-            tempo_a,
-            tempo_b,
-            reasoning,
-            warnings,
-            archetype=archetype,
-            breath_beats=breath_beats,
-            t_impact=t_impact,
-            t_intro=t_intro,
-            t_breath=t_breath,
+        # Evaluate Song C Mashup Mode confidence gate (requires real 4-stem separation)
+        from .composer import build_mashup_gain_profiles, evaluate_mashup_gate
+
+        required_stems = ("drums", "bass", "other", "vocals")
+        label_a = (getattr(context.stems_a, "source_label", "") or "").lower() if context.stems_a else ""
+        label_b = (getattr(context.stems_b, "source_label", "") or "").lower() if context.stems_b else ""
+        has_real_stems = (
+            bool(getattr(context.config.dcp_features, "enable_mashup_mode", True))
+            and context.stems_a is not None
+            and context.stems_b is not None
+            and all(s in view_a for s in required_stems)
+            and all(s in view_b for s in required_stems)
+            and ("dsp" not in label_a)
+            and ("dsp" not in label_b)
         )
+        song_a_voc_rms = 0.0
+        if has_real_stems and "vocals" in view_a:
+            voc_buf = view_a["vocals"]
+            sr_a = voc_buf.sample_rate
+            s_idx = max(0, int(round((bridge_start_a + t_intro) * sr_a)))
+            e_idx = min(voc_buf.frames, int(round((bridge_start_a + max(t_breath, t_intro + 0.25)) * sr_a)))
+            if e_idx > s_idx:
+                seg = voc_buf.samples[:, s_idx:e_idx]
+                song_a_voc_rms = float(np.sqrt(np.mean(seg.astype(np.float64) ** 2)))
+
+        root_pc_a = None
+        root_pc_b = None
+        if composed_plan is not None:
+            if hasattr(composed_plan, "launchpad_phrase_a"):
+                root_pc_a = getattr(composed_plan.launchpad_phrase_a, "bass_root_pc", None)
+            if hasattr(composed_plan, "impact_phrase_b"):
+                root_pc_b = getattr(composed_plan.impact_phrase_b, "bass_root_pc", None)
+
+        mashup_decision = evaluate_mashup_gate(
+            has_real_stems=has_real_stems,
+            warp_ratio_b=warp_ratio_b,
+            root_pc_a=root_pc_a,
+            root_pc_b=root_pc_b,
+            song_a_vocal_rms_in_bridge=song_a_voc_rms,
+        )
+
+        # Ensure mashup DJ breath pocket has room when mashup mode engages
+        if mashup_decision.enabled and (t_impact - t_breath) < 0.05 and (t_impact - t_intro) >= 0.4:
+            mashup_breath_s = min(0.32, 0.5 * (60.0 / max(40.0, grid_bpm_pre)))
+            t_breath = max(t_intro + 0.05, t_impact - mashup_breath_s)
+
+        if mashup_decision.enabled:
+            raw_profiles = build_mashup_gain_profiles(
+                duration_s=duration,
+                t_intro_s=t_intro,
+                t_breath_s=t_breath,
+                t_impact_s=t_impact,
+                floor_db=floor_db,
+            )
+            eps = 1e-3
+            max_gain_db = context.config.transition.max_automation_gain_db
+
+            def _clean_pts(raw_pts: list[tuple[float, float]]) -> tuple[GainPoint, ...]:
+                pts_sorted = sorted(raw_pts, key=lambda p: p[0])
+                cleaned: list[GainPoint] = []
+                for ts, db in pts_sorted:
+                    tc = max(eps, min(duration - eps, float(ts)))
+                    dc = max(floor_db, min(max_gain_db, float(db)))
+                    if cleaned and tc <= cleaned[-1].time_s + 1e-4:
+                        cleaned[-1] = GainPoint(cleaned[-1].time_s, dc)
+                    else:
+                        cleaned.append(GainPoint(tc, dc))
+                if not cleaned:
+                    return (GainPoint(eps, 0.0), GainPoint(duration - eps, 0.0))
+                if cleaned[0].time_s > eps:
+                    cleaned.insert(0, GainPoint(eps, cleaned[0].gain_db))
+                if cleaned[-1].time_s < duration - eps:
+                    cleaned.append(GainPoint(duration - eps, cleaned[-1].gain_db))
+                if len(cleaned) < 2:
+                    cleaned = [GainPoint(eps, cleaned[0].gain_db), GainPoint(duration - eps, cleaned[0].gain_db)]
+                return tuple(cleaned)
+
+            automations = []
+            for src_key, view in (("a", view_a), ("b", view_b)):
+                for stem_name in _ordered_names(view):
+                    pts_raw = raw_profiles.get((src_key, stem_name))
+                    if pts_raw is None:
+                        pts_raw = [(0.0, 0.0), (t_impact, floor_db), (duration, floor_db)] if src_key == "a" else [(0.0, floor_db), (t_impact, 0.0), (duration, 0.0)]
+                    effects: tuple[EffectSpec, ...] = ()
+                    if src_key == "b" and stem_name == "drums" and t_breath > t_intro + 0.02:
+                        s_ef = max(eps, min(duration - eps, t_intro))
+                        e_ef = max(s_ef + 0.01, min(duration - eps, t_breath))
+                        if e_ef > s_ef + 0.01:
+                            effects = (
+                                EffectSpec(
+                                    kind="zdf_highpass_sweep",
+                                    start_s=round(s_ef, 6),
+                                    end_s=round(e_ef, 6),
+                                    start_hz=80.0,
+                                    end_hz=360.0,
+                                ),
+                            )
+                    automations.append(
+                        StemAutomation(
+                            source=src_key,
+                            stem=stem_name,
+                            points=_clean_pts(pts_raw),
+                            curve="smoothstep",
+                            effects=effects,
+                        )
+                    )
+            reasoning.append(mashup_decision.reason)
+        else:
+            # Build automations following the adaptive Producer Matrix
+            automations = self._build_studio_remix_automations(
+                context,
+                view_a,
+                view_b,
+                duration,
+                bridge_start_a,
+                launchpad_a,
+                impact_b,
+                breath_start,
+                breath_end,
+                bar_duration_a,
+                bar_duration_b,
+                floor_db,
+                tempo_a,
+                tempo_b,
+                reasoning,
+                warnings,
+                archetype=archetype,
+                breath_beats=breath_beats,
+                t_impact=t_impact,
+                t_intro=t_intro,
+                t_breath=t_breath,
+            )
 
         # Single shared source-position map: hold warp_ratio_b constant while A's
         # drums and bass are audible, then ramp smoothly back to 1.0 before exit.
@@ -1530,6 +1638,10 @@ class StudioRemixStrategy:
 
         metadata = {
             "studio_remix": True,
+            "mashup_mode": bool(mashup_decision.enabled),
+            "mashup_pitch_shift_semitones": float(mashup_decision.pitch_shift_semitones),
+            "mashup_pitch_target": str(mashup_decision.pitch_target),
+            "mashup_reason": str(mashup_decision.reason),
             "archetype": archetype,
             "transition_mode": transition_mode,
             "feasibility_score": round(feasibility_score, 4),
