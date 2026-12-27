@@ -35,6 +35,7 @@ from .dsp_fallback import (
 )
 from .effects import apply_lowpass_sweep
 from .song_c import (
+    generate_harmonic_shimmer_swell,
     generate_noise_riser,
     generate_reverse_crash,
     generate_sub_bass_808,
@@ -1788,15 +1789,33 @@ def render_plan(
             except Exception:
                 pass
 
-            # 3. Noise Riser during build-up (keyed to pre-impact grid)
+            # 3. Noise Riser during build-up (keyed to pre-impact grid & Song B root)
             try:
                 riser_dur = max(0.5, t_breath_rel - t_intro_rel)
                 riser_db = _feat_float("riser_level_db", -8.0)
+                root_pc_b = int(plan.metadata.get("bass_root_b", 2))
                 riser = generate_noise_riser(
-                    duration_s=riser_dur, sr=sample_rate, level_db=riser_db, sidechain_bpm=bpm_pre
+                    duration_s=riser_dur,
+                    sr=sample_rate,
+                    level_db=riser_db,
+                    sidechain_bpm=bpm_pre,
+                    root_pitch_class=root_pc_b,
                 )
                 riser = _declick(riser, sample_rate)
                 _add_extra(riser, intro_frame)
+                if mashup_active and riser_dur >= 0.5:
+                    shimmer = generate_harmonic_shimmer_swell(
+                        duration_s=riser_dur,
+                        sr=sample_rate,
+                        root_pitch_class=root_pc_b,
+                        level_db=-18.0,
+                    )
+                    shimmer = _declick(shimmer, sample_rate, fade_in_s=0.05, fade_out_s=0.05)
+                    _add_extra(shimmer, intro_frame)
+                    add_unique_note(
+                        notes,
+                        f"Song C Mashup: layered key-locked harmonic shimmer swell (pc={root_pc_b}, -18 dB).",
+                    )
             except Exception:
                 pass
 

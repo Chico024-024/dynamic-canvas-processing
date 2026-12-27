@@ -1499,6 +1499,28 @@ class StudioRemixStrategy:
             if hasattr(composed_plan, "impact_phrase_b"):
                 root_pc_b = getattr(composed_plan.impact_phrase_b, "bass_root_pc", None)
 
+        # Window-local key analysis (falls back to phrase/global key if confidence < 0.25)
+        try:
+            from ..analysis.basic import analyze_window_key, key_name_to_pitch_class
+
+            _ka, _cama, conf_a, pc_a = analyze_window_key(
+                context.song_a, bridge_start_a, bridge_start_a + max(1.0, t_impact)
+            )
+            if pc_a is not None and conf_a >= 0.25:
+                root_pc_a = pc_a
+            elif root_pc_a is None and context.analysis_a and context.analysis_a.key:
+                root_pc_a = key_name_to_pitch_class(context.analysis_a.key)
+
+            _kb, _camb, conf_b, pc_b = analyze_window_key(
+                context.song_b, cue_offset_b_s, cue_offset_b_s + max(1.0, duration)
+            )
+            if pc_b is not None and conf_b >= 0.25:
+                root_pc_b = pc_b
+            elif root_pc_b is None and context.analysis_b and context.analysis_b.key:
+                root_pc_b = key_name_to_pitch_class(context.analysis_b.key)
+        except Exception:
+            pass
+
         mashup_decision = evaluate_mashup_gate(
             has_real_stems=has_real_stems,
             warp_ratio_b=warp_ratio_b,

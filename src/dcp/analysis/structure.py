@@ -475,3 +475,172 @@ __all__ = [
     "SECTION_LABELS",
     "SECTION_COLORS",
 ]
+
+
+def _block_feature_matrix(
+    mono: np.ndarray,
+    sr: int,
+    boundaries_s: list[float],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute per-block (rms, low_ratio, spectral_profile) across structural blocks."""
+    from scipy import signal as sp_signal
+
+    n_blocks = max(0, len(boundaries_s) - 1)
+    rms = np.zeros(n_blocks, dtype=np.float64)
+    low_ratio = np.zeros(n_blocks, dtype=np.float64)
+    band_edges_hz = (60.0, 160.0, 400.0, 1200.0, 3500.0, 8000.0, min(16000.0, 0.48 * sr))
+    spec_prof = np.zeros((n_blocks, len(band_edges_hz) - 1), dtype=np.float64)
+
+    nyq = 0.5 * sr
+    sos_low = sp_signal.butter(2, min(0.45, 150.0 / nyq), btype="lowpass", output="sos")
+
+    for i in range(n_blocks):
+        s0 = max(0, min(mono.size, int(round(boundaries_s[i] * sr))))
+        s1 = max(s0, min(mono.size, int(round(boundaries_s[i + 1] * sr))))
+        seg = mono[s0:s1].astype(np.float64, copy=False)
+        if seg.size < 64:
+            continue
+        rms[i] = float(np.sqrt(np.mean(seg * seg)))
+        low = sp_signal.sosfilt(sos_low, seg)
+        low_ratio[i] = float(np.mean(low * low) / (np.mean(seg * seg) + 1e-12))
+
+        n_fft = min(4096, 1 << int(np.floor(np.log2(seg.size))))
+        win = np.hanning(n_fft)
+        mag2 = np.abs(np.fft.rfft(seg[:n_fft] * win)) ** 2
+        freqs = np.fft.rfftfreq(n_fft, d=1.0 / sr)
+        for b in range(len(band_edges_hz) - 1):
+            mask = (freqs >= band_edges_hz[b]) & (freqs < band_edges_hz[b + 1])
+            spec_prof[i, b] = float(np.log1p(np.mean(mag2[mask]))) if np.any(mask) else 0.0
+        norm = float(np.linalg.norm(spec_prof[i]))
+        if norm > 1e-9:
+            spec_prof[i] /= norm
+
+    return rms, low_ratio, spec_prof
+
+
+def segment_structure_cpu(
+    buffer: AudioBuffer,
+    analysis: TrackAnalysis | None = None,
+    bars_per_block: int = 4,
+) -> list[tuple[float, float, str]]:
+    """Dependency-free CPU phrase & section segmenter aligned to 4-bar hypermeter blocks."""
+    track_info = analysis or analyze_track(buffer)
+    dur = buffer.duration_s
+    if dur < 4.0:
+        return [(0.0, dur, "other")]
+
+    downbeats = list(track_info.downbeat_times_s)
+    if len(downbeats) >= bars_per_block + 1:
+        boundaries = [0.0]
+        for idx in range(0, len(downbeats), bars_per_block):
+            t = float(downbeats[idx])
+            if t - boundaries[-1] >= 1.5 and dur - t >= 1.5:
+                boundaries.append(t)
+        boundaries.append(dur)
+    else:
+        step = 4.0
+        boundaries = [float(t) for t in np.arange(0.0, dur, step)]
+        if dur - boundaries[-1] < 1.5 and len(boundaries) > 1:
+            boundaries[-1] = dur
+        else:
+            boundaries.append(dur)
+
+    rms, low_ratio, _spec_prof = _block_feature_matrix(buffer.mono(), buffer.sample_rate, boundaries)
+    n_blocks = rms.size
+    if n_blocks == 0:
+        return [(0.0, dur, "other")]
+
+    active_rms = rms[rms > 1e-4]
+    if active_rms.size == 0:
+        return [(0.0, dur, "outro")]
+
+    q30 = float(np.percentile(active_rms, 30.0))
+    q70 = float(np.percentile(active_rms, 70.0))
+    med_low = float(np.median(low_ratio))
+
+    raw_segments: list[tuple[float, float, str]] = []
+    for i in range(n_blocks):
+        t0, t1 = boundaries[i], boundaries[i + 1]
+        pos = t0 / max(dur, 1e-6)
+        r = rms[i]
+        lr = low_ratio[i]
+
+        if i == 0 and (r < q70 or pos < 0.15):
+            label = "intro"
+        elif i == n_blocks - 1 and (r < q70 or pos > 0.85):
+            label = "outro"
+        elif r >= q70 and lr >= 0.75 * med_low:
+            label = "chorus"
+        elif r <= q30:
+            label = "breakdown" if 0.15 < pos < 0.85 else ("intro" if pos <= 0.15 else "outro")
+        else:
+            label = "verse"
+        raw_segments.append((t0, t1, label))
+
+    merged: list[tuple[float, float, str]] = []
+    for seg in raw_segments:
+        if merged and merged[-1][2] == seg[2]:
+            merged[-1] = (merged[-1][0], seg[1], seg[2])
+        else:
+            merged.append(seg)
+    return merged
+
+
+def segment_structure_auto(
+    buffer: AudioBuffer,
+    analysis: TrackAnalysis | None = None,
+    config: AnalysisConfig | None = None,
+) -> list[tuple[float, float, str]]:
+    """Run neural structure segmentation when available, else CPU hypermeter segmentation."""
+    if neural_structure_available():
+        try:
+            return segment_structure_neural(buffer, config)
+        except Exception:
+            pass
+    return segment_structure_cpu(buffer, analysis=analysis)
+
+
+def recommend_music_aware_cues(
+    buffer_a: AudioBuffer,
+    analysis_a: TrackAnalysis,
+    buffer_b: AudioBuffer,
+    analysis_b: TrackAnalysis,
+    transition_s: float,
+) -> dict[str, float | str]:
+    """Recommend musical exit (Song A) and entry (Song B) cues aligned to phrase boundaries."""
+    segs_a = segment_structure_auto(buffer_a, analysis=analysis_a)
+    segs_b = segment_structure_auto(buffer_b, analysis=analysis_b)
+
+    max_start_a = max(0.0, buffer_a.duration_s - transition_s)
+    best_exit_a = max_start_a
+    exit_reason = "tail_default"
+    for t0, _t1, label in reversed(segs_a):
+        if label in ("outro", "breakdown") and 0.35 * buffer_a.duration_s <= t0 <= max_start_a:
+            best_exit_a = t0
+            exit_reason = f"phrase_{label}_entry"
+            break
+    if exit_reason == "tail_default" and analysis_a.downbeat_times_s:
+        eligible = [d for d in analysis_a.downbeat_times_s if d <= max_start_a]
+        if eligible:
+            best_exit_a = float(eligible[-1])
+            exit_reason = "last_valid_downbeat"
+
+    max_cue_b = max(0.0, buffer_b.duration_s - transition_s - 4.0)
+    best_cue_b = 0.0
+    entry_reason = "track_start"
+    for _t0, t1, label in segs_b:
+        if label == "intro" and t1 <= min(max_cue_b, 0.30 * buffer_b.duration_s):
+            best_cue_b = float(t1)
+            entry_reason = "skip_intro_to_groove"
+            break
+    if analysis_b.downbeat_times_s:
+        nearest = min(analysis_b.downbeat_times_s, key=lambda d: abs(d - best_cue_b))
+        if abs(nearest - best_cue_b) <= 1.5 and nearest <= max_cue_b:
+            best_cue_b = float(nearest)
+
+    return {
+        "recommended_start_a_s": round(float(best_exit_a), 4),
+        "recommended_cue_b_s": round(float(best_cue_b), 4),
+        "exit_reason": exit_reason,
+        "entry_reason": entry_reason,
+    }

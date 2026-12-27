@@ -629,3 +629,47 @@ def analyze_track(
         mfcc_std=mfcc_std,
     )
 
+
+
+_NOTE_TO_PC: dict[str, int] = {
+    "C": 0, "C#": 1, "Db": 1, "D": 2, "D#": 3, "Eb": 3,
+    "E": 4, "F": 5, "F#": 6, "Gb": 6, "G": 7, "G#": 8,
+    "Ab": 8, "A": 9, "A#": 10, "Bb": 10, "B": 11,
+}
+
+
+def key_name_to_pitch_class(key_name: str | None) -> int | None:
+    """Parse a root pitch class (0..11) from a key string like 'F# minor', 'Bb major', or 'Am'."""
+    if not key_name:
+        return None
+    token = key_name.strip().split()[0]
+    if not token:
+        return None
+    if len(token) >= 2 and token[1] in ("#", "b"):
+        note = token[:2]
+    else:
+        note = token[0]
+    return _NOTE_TO_PC.get(note)
+
+
+def analyze_window_key(
+    buffer: AudioBuffer,
+    start_s: float,
+    end_s: float,
+) -> tuple[str | None, str | None, float, int | None]:
+    """Detect local musical key strictly inside [start_s, end_s].
+
+    Returns (key_name, camelot_code, confidence, root_pitch_class).
+    Falls back cleanly if the slice is shorter than 1.0 second.
+    """
+    sr = buffer.sample_rate
+    mono = buffer.mono()
+    s0 = max(0, min(mono.size, int(round(start_s * sr))))
+    s1 = max(s0, min(mono.size, int(round(end_s * sr))))
+    seg = mono[s0:s1]
+    if seg.size < sr:
+        return None, None, 0.0, None
+    key_name, camelot, _mode, conf = detect_key(seg, sr)
+    if key_name == "unknown":
+        return None, None, 0.0, None
+    return key_name, camelot, float(conf), key_name_to_pitch_class(key_name)

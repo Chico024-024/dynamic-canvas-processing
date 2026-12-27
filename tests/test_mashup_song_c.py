@@ -379,7 +379,7 @@ def test_studio_remix_strategy_wires_mashup_gate() -> None:
         return AudioBuffer(np.vstack([sig, sig]), sr)
 
     stems_a = StemSet({"drums": _s(80.0), "bass": _s(55.0), "other": _s(220.0), "vocals": _s(660.0)}, "demucs_a")
-    stems_b = StemSet({"drums": _s(90.0), "bass": _s(55.0), "other": _s(220.0), "vocals": _s(550.0)}, "demucs_b")
+    stems_b = StemSet({"drums": _s(90.0), "bass": _s(55.0), "other": _s(220.0), "vocals": _s(660.0)}, "demucs_b")
     mix_a = AudioBuffer(sum(s.samples for s in stems_a.stems.values()) * 0.5, sr)
     mix_b = AudioBuffer(sum(s.samples for s in stems_b.stems.values()) * 0.5, sr)
 
