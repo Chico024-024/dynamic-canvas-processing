@@ -91,6 +91,7 @@ class DCPFeatureConfig:
     enable_drum_regroove: bool = True
     enable_master_glue: bool = True
     enable_tempo_lock: bool = True
+    enable_mashup_mode: bool = True
     effect_edge_crossfade_ms: float = 6.0
     riser_level_db: float = -8.0
     crash_level_db: float = -6.0

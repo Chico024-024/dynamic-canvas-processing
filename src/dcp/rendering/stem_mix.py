@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import numpy as np
-from .common import true_peak_envelope, true_peak_gain
 from dataclasses import replace
+from typing import Any
+
+import numpy as np
 
 from ..audio_io import match_format
 from ..config import DEFAULT_CONFIG, DCPConfig
@@ -15,24 +16,30 @@ from ..models import (
     RenderError,
     StemSet,
 )
-from ..transitions.plan import EffectSpec, StemAutomation, TransitionPlan, validate_plan
 from ..transitions.curves import interpolate_gain
-from .common import RenderResult, add_unique_note, finalize_output
-from .effects import apply_lowpass_sweep
-from .dsp_fallback import (
-    process_zdf_svf_sweep_numpy,
-    process_sidechain_compressor_numpy,
-    process_fdn_freeze_numpy,
-    time_stretch_phase_vocoder_numpy,
-    process_master_bus_glue_numpy,
+from ..transitions.plan import EffectSpec, StemAutomation, TransitionPlan, validate_plan
+from .common import (
+    RenderResult,
+    add_unique_note,
+    finalize_output,
+    true_peak_envelope,
+    true_peak_gain,
 )
+from .drum_regroove import regroove_drums_half_time
+from .dsp_fallback import (
+    process_fdn_freeze_numpy,
+    process_master_bus_glue_numpy,
+    process_sidechain_compressor_numpy,
+    process_zdf_svf_sweep_numpy,
+    time_stretch_phase_vocoder_numpy,
+)
+from .effects import apply_lowpass_sweep
 from .song_c import (
     generate_noise_riser,
     generate_reverse_crash,
     generate_sub_bass_808,
 )
 from .vocal_chop import generate_vocal_chops
-from .drum_regroove import regroove_drums_half_time
 
 
 def _blend_effect_edges(
@@ -68,6 +75,202 @@ def _blend_effect_edges(
             wet_segment[..., -ramp_len:] * w + dry_segment[..., -ramp_len:] * (1.0 - w)
         )
     return blended
+
+
+def _pitch_shift_vocal_semitones(
+    audio: np.ndarray,
+    sr: int,
+    semitones: float,
+) -> np.ndarray:
+    """Pitch-shift a short vocal window by up to +-2 semitones without changing length.
+
+    Uses the existing phase vocoder to time-stretch by 2^(semitones/12), then
+    performs zero-padded FFT sinc resampling back to the exact original length.
+    """
+    semi = float(np.clip(semitones, -2.0, 2.0))
+    n_src = audio.shape[1]
+    if abs(semi) < 0.05 or n_src < 256:
+        return audio
+
+    from scipy.signal import resample
+
+    pitch_ratio = float(2.0 ** (semi / 12.0))
+    n_stretched = max(64, int(round(n_src * pitch_ratio)))
+    fft_size = max(64, min(2048, n_src))
+    hop = max(32, fft_size // 4)
+    n_out_frames = max(2, int(np.ceil(n_stretched / hop)) + 1)
+    src_steps = np.linspace(0.0, max(0.0, (n_src - 1) / hop), n_out_frames, dtype=np.float64)
+
+    stretched = time_stretch_phase_vocoder_numpy(
+        audio.astype(np.float32, copy=False),
+        pitch_ratio,
+        n_fft=fft_size,
+        hop_length=hop,
+        source_time_steps_frames=src_steps,
+    )
+    if stretched.shape[1] >= n_stretched:
+        stretched = stretched[:, :n_stretched]
+    else:
+        stretched = np.pad(stretched, ((0, 0), (0, n_stretched - stretched.shape[1])))
+
+    # Zero-pad both sides before FFT resampling to avoid wrap-around edge ringing.
+    pad_str = min(512, max(64, n_stretched // 8))
+    pad_out = int(round(pad_str / pitch_ratio))
+    padded_str = np.pad(stretched.astype(np.float64), ((0, 0), (pad_str, pad_str)))
+    target_padded_len = max(n_src + 2 * pad_out, int(round(padded_str.shape[1] / pitch_ratio)))
+    resampled = resample(padded_str, target_padded_len, axis=1)
+    shifted = resampled[:, pad_out : pad_out + n_src]
+    if shifted.shape[1] < n_src:
+        shifted = np.pad(shifted, ((0, 0), (0, n_src - shifted.shape[1])))
+    return shifted.astype(audio.dtype, copy=False)
+
+
+def _find_loudest_phrase_window(
+    audio: np.ndarray,
+    start_f: int,
+    end_f: int,
+    phrase_len: int,
+) -> tuple[int, int]:
+    """Return [s, e] of the highest-RMS `phrase_len` window inside [start_f, end_f]."""
+    n_total = audio.shape[1]
+    s = max(0, min(n_total, start_f))
+    e = max(s, min(n_total, end_f))
+    if e - s <= phrase_len:
+        return max(0, e - phrase_len), e
+
+    seg = audio[:, s:e].astype(np.float64, copy=False)
+    energy = np.mean(seg * seg, axis=0)
+    cs = np.empty(energy.size + 1, dtype=np.float64)
+    cs[0] = 0.0
+    np.cumsum(energy, out=cs[1:])
+    win_energy = cs[phrase_len:] - cs[:-phrase_len]
+    best = int(np.argmax(win_energy))
+    return s + best, s + best + phrase_len
+
+
+def _constant_power_air_echo(
+    phrase: np.ndarray,
+    sr: int,
+    bpm: float,
+    channels: int,
+) -> np.ndarray | None:
+    """Create a mono-safe, constant-power high-band (>2.5 kHz) 3-tap stereo air echo."""
+    if phrase.shape[1] <= 64:
+        return None
+
+    from scipy.signal import butter, sosfiltfilt
+
+    nyq = 0.5 * sr
+    hp_cut = min(0.92, 2500.0 / nyq)
+    sos_hp = butter(4, hp_cut, btype="highpass", output="sos")
+    tail = phrase.astype(np.float64, copy=True)
+    # Collapse to mono before constant-power panning so L/R taps sum cleanly on phone speakers.
+    mono_tail = np.mean(tail, axis=0, keepdims=True)
+    air_mono = sosfiltfilt(sos_hp, mono_tail, axis=1)[0]
+
+    beat_s = 60.0 / max(float(bpm), 40.0)
+    tap_delay = max(1, int(round(0.5 * beat_s * sr)))
+    phrase_len = air_mono.size
+    total_echo = phrase_len + 3 * tap_delay
+    echo = np.zeros((channels, total_echo), dtype=np.float64)
+
+    # Constant-power pan angles (cos^2 + sin^2 == 1): Left, Right, Center.
+    taps = (
+        (0.24, 0.16 * np.pi),
+        (0.15, 0.34 * np.pi),
+        (0.09, 0.25 * np.pi),
+    )
+    for tap_idx, (gain_lin, theta) in enumerate(taps):
+        pos = tap_idx * tap_delay
+        if channels == 2:
+            echo[0, pos : pos + phrase_len] += air_mono * (gain_lin * float(np.cos(theta)))
+            echo[1, pos : pos + phrase_len] += air_mono * (gain_lin * float(np.sin(theta)))
+        else:
+            echo[:, pos : pos + phrase_len] += air_mono * gain_lin
+
+    return _declick(echo.astype(np.float32), sr)
+
+
+def _apply_band_duck(
+    target_seg: np.ndarray,
+    key_seg: np.ndarray,
+    sr: int,
+    *,
+    lo_hz: float,
+    hi_hz: float,
+    max_duck_db: float,
+    floor_rms: float = 0.02,
+    range_rms: float = 0.12,
+) -> np.ndarray | None:
+    """Dynamically duck a frequency band of `target_seg` driven by `key_seg` RMS envelope."""
+    seg_len = target_seg.shape[1]
+    if seg_len <= 64 or key_seg.shape[1] <= 64:
+        return None
+
+    from scipy.signal import butter, sosfiltfilt
+
+    nyq = 0.5 * sr
+    lo = lo_hz / nyq
+    hi = min(0.95, hi_hz / nyq)
+    if not (0.0 < lo < hi):
+        return None
+
+    key_mono = np.mean(key_seg.astype(np.float64, copy=False), axis=0)
+    env_win = max(1, int(round(0.045 * sr)))
+    key_env = np.sqrt(
+        np.convolve(key_mono * key_mono, np.ones(env_win) / env_win, mode="same")
+    )
+    if key_env.size < seg_len:
+        key_env = np.pad(key_env, (0, seg_len - key_env.size))
+    else:
+        key_env = key_env[:seg_len]
+
+    activity = np.clip((key_env - floor_rms) / max(1e-6, range_rms), 0.0, 1.0)
+    if float(np.max(activity)) < 1e-4:
+        return None
+
+    duck_depth = 1.0 - 10.0 ** (-abs(max_duck_db) / 20.0)
+    cut_env = (duck_depth * activity).astype(np.float64)
+    sos = butter(2, [lo, hi], btype="bandpass", output="sos")
+    band = sosfiltfilt(sos, target_seg.astype(np.float64, copy=False), axis=1)
+    return target_seg - band * cut_env[np.newaxis, :]
+
+
+def _apply_dj_breath_pocket(
+    buf: np.ndarray,
+    sr: int,
+    start_f: int,
+    end_f: int,
+    *,
+    dip_db: float = 9.0,
+    hpf_hz: float = 280.0,
+) -> bool:
+    """Carve a short pre-drop DJ air pocket (HPF + dip) without creating dead silence."""
+    n_total = buf.shape[1]
+    s = max(0, min(n_total, start_f))
+    e = max(s, min(n_total, end_f))
+    seg_len = e - s
+    if seg_len <= 64:
+        return False
+
+    from scipy.signal import butter, sosfiltfilt
+
+    seg = buf[:, s:e].astype(np.float64, copy=True)
+    nyq = 0.5 * sr
+    sos_hp = butter(2, min(0.90, hpf_hz / nyq), btype="highpass", output="sos")
+    hp_seg = sosfiltfilt(sos_hp, seg, axis=1) * float(10.0 ** (-abs(dip_db) / 20.0))
+
+    # Smooth 12 ms entry into the breath and crisp 8 ms release right onto Beat 1.
+    ramp_in = min(int(round(0.012 * sr)), seg_len // 3)
+    ramp_out = min(int(round(0.008 * sr)), seg_len // 3)
+    wet_w = np.ones(seg_len, dtype=np.float64)
+    if ramp_in >= 4:
+        wet_w[:ramp_in] = 0.5 * (1.0 - np.cos(np.pi * np.arange(ramp_in) / ramp_in))
+    if ramp_out >= 4:
+        wet_w[-ramp_out:] = 0.5 * (1.0 + np.cos(np.pi * np.arange(ramp_out) / ramp_out))
+
+    buf[:, s:e] = seg * (1.0 - wet_w[np.newaxis, :]) + hp_seg * wet_w[np.newaxis, :]
+    return True
 
 
 def apply_effect_spec_to_stem(
@@ -203,8 +406,6 @@ def apply_effect_spec_to_stem(
         if 0 < delay_samples < seg_len:
             in_scaled = (segment * send_lvl).astype(np.float32)
             delayed = np.zeros_like(in_scaled)
-            # Chunk-vectorized comb delay: each block of length `delay_samples` depends
-            # strictly on the previous block, eliminating the slow per-sample Python loop.
             for pos in range(delay_samples, seg_len, delay_samples):
                 chunk_end = min(pos + delay_samples, seg_len)
                 chunk_len = chunk_end - pos
@@ -229,7 +430,7 @@ def rendered_duration_s(
     return max(song_a.duration_s, plan.start_time_s + remaining_b)
 
 
-def _declick(asset, sample_rate, fade_in_s=0.003, fade_out_s=0.03):
+def _declick(asset: np.ndarray, sample_rate: int, fade_in_s: float = 0.003, fade_out_s: float = 0.03) -> np.ndarray:
     """Raised-cosine edges so an injected sound never starts or stops abruptly."""
     out = np.array(asset, copy=True)
     for seconds, at_end in ((fade_in_s, False), (fade_out_s, True)):
@@ -282,7 +483,6 @@ def render_plan(
         )
     cue_start_frames = int(round(max(0.0, cue_offset_b_s) * sample_rate))
 
-    # Determine maximum available frames for Song B across mix and all stems
     b_max_frames = song_b.frames
     if stems_b is not None:
         b_max_frames = max(b_max_frames, *(buf.frames for buf in stems_b.stems.values()))
@@ -294,6 +494,10 @@ def render_plan(
     )
     output = np.zeros((song_a.channels, total_frames), dtype=np.float64)
     notes: list[str] = []
+
+    win_s = max(0, min(total_frames, int(round(plan.start_time_s * sample_rate))))
+    win_e = max(win_s, min(total_frames, int(round((plan.start_time_s + plan.duration_s) * sample_rate))))
+    win_len = win_e - win_s
 
     sources: dict[str, tuple[AudioBuffer, StemSet | None]] = {
         "a": (song_a, stems_a),
@@ -332,11 +536,8 @@ def render_plan(
             )
 
     cache: dict[tuple[str, str], tuple[AudioBuffer, tuple[str, ...]]] = {}
-
-    # List to collect wet freeze ghost tails for post-glue re-addition
     ghost_tails: list[tuple[np.ndarray, int, int]] = []
 
-    # Resolve modular DCP feature configuration (config + optional plan metadata overrides)
     dcp_feat = cfg.dcp_features
     meta_feat = plan.metadata.get("dcp_features") if isinstance(plan.metadata.get("dcp_features"), dict) else {}
 
@@ -358,10 +559,9 @@ def render_plan(
     enable_drum_regroove = _feat_bool("enable_drum_regroove")
     enable_master_glue = _feat_bool("enable_master_glue")
     enable_tempo_lock = _feat_bool("enable_tempo_lock")
+    enable_mashup_mode = _feat_bool("enable_mashup_mode", True)
     edge_xfade_ms = _feat_float("effect_edge_crossfade_ms", 6.0)
 
-    # Stem Quality Guard: If stems are from the DSP fallback tier, auto-disable features
-    # that produce muddy artifacts on un-isolated stems unless explicitly forced
     is_dsp_tier = False
     if stems_a and "dsp" in (stems_a.source_label or "").lower():
         is_dsp_tier = True
@@ -370,6 +570,36 @@ def render_plan(
     if is_dsp_tier and not _feat_bool("dcp_force_dsp_features", False):
         enable_vocal_chops = False
         enable_drum_regroove = False
+
+    # Song C Mashup Mode activates when composer sets `mashup_mode=True` and stem isolation is real.
+    mashup_requested = bool(plan.metadata.get("mashup_mode", False))
+    mashup_active = (
+        mashup_requested
+        and enable_mashup_mode
+        and bool(plan.metadata.get("studio_remix"))
+        and not plan.metadata.get("degraded", False)
+        and not is_dsp_tier
+        and stems_a is not None
+        and "vocals" in stems_a
+        and stems_b is not None
+        and "drums" in stems_b
+    )
+    mashup_pitch_semitones = float(plan.metadata.get("mashup_pitch_shift_semitones", 0.0) or 0.0)
+
+    bpm_pre = float(
+        plan.metadata.get("grid_bpm_pre", plan.metadata.get("master_bpm", plan.metadata.get("tempo_a", 126.0)))
+        or 126.0
+    )
+    bpm_post = float(
+        plan.metadata.get("grid_bpm_post", plan.metadata.get("tempo_b", 126.0))
+        or 126.0
+    )
+
+    t_impact_rel = float(plan.metadata.get("t_impact_s", plan.duration_s * (2.0 / 3.0)))
+    t_intro_rel = float(plan.metadata.get("t_intro_s", t_impact_rel * 0.5))
+    beat_pre_s = 60.0 / max(bpm_pre, 40.0)
+    default_breath_s = max(t_intro_rel, t_impact_rel - min(0.32, 0.5 * beat_pre_s))
+    t_breath_rel = float(plan.metadata.get("t_breath_s", default_breath_s))
 
     def resolve(source: str, stem: str) -> AudioBuffer:
         key = (source, stem)
@@ -404,13 +634,9 @@ def render_plan(
         for note in cache[(automation.source, automation.stem)][1]:
             add_unique_note(notes, note)
 
-        # For Song B, apply phase lock cue offset if available
-        # This slices Song B's audio starting from cue_offset_b_s seconds,
-        # so its anchor downbeat aligns with Song A's at the transition start
         if automation.source == "a":
             offset_s = 0.0
             cue_start_s = 0.0
-            cue_start_frames = 0
             audio_to_process = audio.samples
         else:
             offset_s = plan.start_time_s
@@ -423,7 +649,6 @@ def render_plan(
                 )
             transition_frames = int(round(plan.duration_s * sample_rate))
             remaining_frames = audio.frames - cue_start_frames
-            # Tolerance of 1 frame for floating-point rounding
             if remaining_frames + 1 < transition_frames:
                 remaining_s = remaining_frames / sample_rate
                 raise RenderError(
@@ -441,12 +666,12 @@ def render_plan(
                     hold_end_s = compute_drums_bass_silence_time_s(plan.automations, plan.duration_s)
                 warp_map = PiecewiseWarpMap(plan.duration_s, warp_ratio_b, float(hold_end_s))
 
-                win_len = min(transition_frames, audio_to_process.shape[1])
+                b_win_len = min(transition_frames, audio_to_process.shape[1])
                 b_src_consumed = max(1, min(audio_to_process.shape[1], warp_map.source_frames_consumed(sample_rate)))
                 target_fft = 512 if automation.stem == "drums" else 2048
                 fft_size = min(target_fft, b_src_consumed)
                 hop = max(32, fft_size // 4)
-                n_out_frames = max(2, int(np.ceil(win_len / hop)) + 1)
+                n_out_frames = max(2, int(np.ceil(b_win_len / hop)) + 1)
                 t_out_s = np.arange(n_out_frames, dtype=np.float64) * hop / sample_rate
                 src_steps = warp_map.source_time_s(t_out_s) * sample_rate / hop
 
@@ -457,14 +682,12 @@ def render_plan(
                     hop_length=hop,
                     source_time_steps_frames=src_steps,
                 )
-                if stretched_win.shape[1] >= win_len:
-                    stretched_win = stretched_win[:, :win_len]
+                if stretched_win.shape[1] >= b_win_len:
+                    stretched_win = stretched_win[:, :b_win_len]
                 else:
-                    pad_w = win_len - stretched_win.shape[1]
+                    pad_w = b_win_len - stretched_win.shape[1]
                     stretched_win = np.pad(stretched_win, ((0, 0), (0, pad_w)))
-                # Short 10ms micro-crossfade resolves STFT phase-vocoder vs raw waveform phase
-                # offset at the exit seam without shortening any beat.
-                micro_len = min(int(round(0.010 * sample_rate)), win_len // 4, b_src_consumed)
+                micro_len = min(int(round(0.010 * sample_rate)), b_win_len // 4, b_src_consumed)
                 if micro_len >= 4:
                     w = 0.5 * (1.0 - np.cos(np.pi * np.arange(micro_len, dtype=np.float64) / max(1, micro_len - 1)))
                     raw_end = audio_to_process[:, b_src_consumed - micro_len : b_src_consumed]
@@ -478,7 +701,35 @@ def render_plan(
         offset_frames = int(round(offset_s * sample_rate))
         transition_start_in_audio_s = plan.start_time_s - offset_s
 
-        # Resolve sidechain key audio (Song B drums or mix) if needed
+        # Mashup pitch-lock: retune Song A's vocal window (<= +-2 semitones) to match Song B's key.
+        if (
+            mashup_active
+            and str(automation.source).lower() == "a"
+            and str(automation.stem).lower() == "vocals"
+            and 0.05 <= abs(mashup_pitch_semitones) <= 2.0
+        ):
+            try:
+                p_start = max(0, int(round((transition_start_in_audio_s + t_intro_rel) * sample_rate)))
+                p_end = min(audio_to_process.shape[1], int(round((transition_start_in_audio_s + t_impact_rel) * sample_rate)))
+                if p_end - p_start >= 256:
+                    audio_to_process = audio_to_process.copy()
+                    dry_voc = audio_to_process[:, p_start:p_end]
+                    shifted_voc = _pitch_shift_vocal_semitones(dry_voc, sample_rate, mashup_pitch_semitones)
+                    audio_to_process[:, p_start:p_end] = _blend_effect_edges(
+                        dry_voc,
+                        shifted_voc,
+                        sample_rate,
+                        at_start=(p_start > 0),
+                        at_end=(p_end < audio_to_process.shape[1]),
+                        crossfade_ms=15.0,
+                    )
+                    add_unique_note(
+                        notes,
+                        f"Song C Mashup: pitch-locked Song A vocals by {mashup_pitch_semitones:+.2f} semitones into Song B key.",
+                    )
+            except Exception:
+                pass
+
         key_audio_samples = None
         has_duck = enable_sidechain_duck and any(
             getattr(e, "kind", "").lower() == "sidechain_duck" for e in automation.effects
@@ -492,26 +743,18 @@ def render_plan(
                     raw_key = resolve("b", MIX_STEM)
                 cue_f = int(round(cue_offset_b_s * sample_rate))
                 sliced_key = raw_key.samples[:, cue_f:]
-                # Lowpass filter sidechain key to 150 Hz so hi-hats do not trigger ducking
                 from scipy import signal
-                sos_key = signal.butter(2, min(150.0, sample_rate * 0.45) / (0.5 * sample_rate), btype="lowpass", output="sos")
+                sos_key = signal.butter(
+                    2, min(150.0, sample_rate * 0.45) / (0.5 * sample_rate), btype="lowpass", output="sos"
+                )
                 sliced_key = signal.sosfilt(sos_key, sliced_key.astype(np.float64), axis=1).astype(np.float32)
                 start_pad_frames = int(round(plan.start_time_s * sample_rate))
                 key_audio_samples = np.pad(sliced_key, ((0, 0), (start_pad_frames, 0)))
             except Exception:
                 key_audio_samples = None
 
-        bpm_pre = float(
-            plan.metadata.get("grid_bpm_pre", plan.metadata.get("master_bpm", plan.metadata.get("tempo_a", 126.0)))
-            or 126.0
-        )
-        bpm_post = float(
-            plan.metadata.get("grid_bpm_post", plan.metadata.get("tempo_b", 126.0))
-            or 126.0
-        )
         bpm_val = bpm_pre
 
-        # Check if stem contains an FDN spatial freeze effect
         freeze_eff = next(
             (
                 e
@@ -520,9 +763,7 @@ def render_plan(
             ),
             None,
         )
-        wet_ghost_tail = None
         if freeze_eff is not None and enable_fdn_freeze:
-            # Generate pure wet freeze reverberant ghost tail (dry=0.0)
             p_dict = dict(getattr(freeze_eff, "params", {}) or {})
             p_dict["dry"] = 0.0
             wet_freeze_spec = EffectSpec(
@@ -533,33 +774,38 @@ def render_plan(
                 end_s=freeze_eff.end_s,
                 params=p_dict,
             )
-            # Feed silence after the window so the reverb can decay naturally.
             sr_i = sample_rate
-            win_start = max(0, int(round(transition_start_in_audio_s * sr_i)))
-            win_end = min(audio_to_process.shape[1], win_start + int(round(plan.duration_s * sr_i)))
+            win_start_loc = max(0, int(round(transition_start_in_audio_s * sr_i)))
+            win_end_loc = min(audio_to_process.shape[1], win_start_loc + int(round(plan.duration_s * sr_i)))
             tail_len = int(round(2.0 * sr_i))
             padded = np.concatenate(
-                [audio_to_process[:, :win_end],
-                 np.zeros((audio_to_process.shape[0], tail_len), dtype=audio_to_process.dtype)],
+                [
+                    audio_to_process[:, :win_end_loc],
+                    np.zeros((audio_to_process.shape[0], tail_len), dtype=audio_to_process.dtype),
+                ],
                 axis=1,
             )
             p_dict.setdefault("freeze_release_s", plan.duration_s)
-            wet_ghost_tail = np.array(apply_effect_spec_to_stem(
-                padded,
-                replace(wet_freeze_spec, params=p_dict, end_s=None),
-                sr=sr_i,
-                bpm=bpm_val,
-                sidechain_key_audio=key_audio_samples,
-                transition_start_s=transition_start_in_audio_s,
-                transition_duration_s=plan.duration_s + 2.0,
-                edge_crossfade_ms=edge_xfade_ms,
-            ), dtype=np.float64)
-            wet_ghost_tail[:, :win_start] = 0.0
-            wet_ghost_tail[:, -(tail_len // 2):] *= 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, tail_len // 2)))
+            wet_ghost_tail = np.array(
+                apply_effect_spec_to_stem(
+                    padded,
+                    replace(wet_freeze_spec, params=p_dict, end_s=None),
+                    sr=sr_i,
+                    bpm=bpm_val,
+                    sidechain_key_audio=key_audio_samples,
+                    transition_start_s=transition_start_in_audio_s,
+                    transition_duration_s=plan.duration_s + 2.0,
+                    edge_crossfade_ms=edge_xfade_ms,
+                ),
+                dtype=np.float64,
+            )
+            wet_ghost_tail[:, :win_start_loc] = 0.0
+            wet_ghost_tail[:, -(tail_len // 2) :] *= 0.5 * (
+                1.0 + np.cos(np.linspace(0.0, np.pi, tail_len // 2))
+            )
             ghost_tails.append(
                 (wet_ghost_tail, offset_frames, max(0, total_frames - offset_frames))
             )
-            # Exclude the freeze effect from the dry stem so the dry path receives gain automation
             effs_to_run = [e for e in automation.effects if e != freeze_eff]
         elif freeze_eff is not None:
             effs_to_run = [e for e in automation.effects if e != freeze_eff]
@@ -595,7 +841,6 @@ def render_plan(
                     edge_crossfade_ms=edge_xfade_ms,
                 )
 
-        # Time axis for gain interpolation should be relative to the sliced audio
         local_times = np.arange(audio_to_process.shape[1], dtype=np.float64) / sample_rate
         relative_times = local_times - transition_start_in_audio_s
         gains = interpolate_gain(
@@ -609,6 +854,8 @@ def render_plan(
         if available <= 0:
             continue
         stem_gain_env = gains[:available]
+
+        # Dynamic vocal presence ducking on Song A's vocal tail against Song B's incoming vocal.
         if (
             plan.metadata.get("studio_remix")
             and str(automation.source).lower() == "a"
@@ -617,73 +864,121 @@ def render_plan(
             and "vocals" in sources["b"][1]
         ):
             try:
-                from scipy.signal import butter, sosfiltfilt
-
                 b_voc = resolve("b", "vocals").samples
                 cue_f_b = int(round(cue_offset_b_s * sample_rate))
-                # Focus on the final 2–4 beats of the overlap window.
-                bpm_duck = float(plan.metadata.get("bpm_post") or plan.metadata.get("bpm_pre") or 120.0)
+                bpm_duck = float(plan.metadata.get("bpm_post") or plan.metadata.get("bpm_pre") or bpm_post)
                 duck_tail_s = min(plan.duration_s, max(0.5, 3.0 * (60.0 / max(bpm_duck, 40.0))))
                 duck_end_f = min(available, int(round((transition_start_in_audio_s + plan.duration_s) * sample_rate)))
                 duck_start_f = max(0, duck_end_f - int(round(duck_tail_s * sample_rate)))
-                if duck_end_f - duck_start_f > 64:
-                    seg_len = duck_end_f - duck_start_f
+                seg_len = duck_end_f - duck_start_f
+                if seg_len > 64:
                     b_seg_s = cue_f_b + max(0, duck_start_f - int(round(transition_start_in_audio_s * sample_rate)))
                     b_seg_e = min(b_voc.shape[1], b_seg_s + seg_len)
-                    if b_seg_e - b_seg_s > 64:
-                        b_mono = np.mean(b_voc[:, b_seg_s:b_seg_e], axis=0)
-                        env_win = max(1, int(round(0.05 * sample_rate)))
-                        b_env = np.sqrt(
-                            np.convolve(b_mono ** 2, np.ones(env_win) / env_win, mode="same")
+                    ducked = _apply_band_duck(
+                        processed[:, duck_start_f:duck_end_f],
+                        b_voc[:, b_seg_s:b_seg_e],
+                        sample_rate,
+                        lo_hz=1500.0,
+                        hi_hz=3500.0,
+                        max_duck_db=2.5,
+                    )
+                    if ducked is not None:
+                        processed = processed.copy()
+                        processed[:, duck_start_f:duck_end_f] = ducked
+                        add_unique_note(
+                            notes,
+                            "Applied gentle 2.5 dB presence-band (1.5-3.5 kHz) ducking on Song A vocal tail.",
                         )
-                        if b_env.size < seg_len:
-                            b_env = np.pad(b_env, (0, seg_len - b_env.size))
-                        # Normalize trigger energy against -26 dBFS floor (~0.05) -> 0..1
-                        activity = np.clip((b_env[:seg_len] - 0.02) / 0.12, 0.0, 1.0)
-                        # Up to ~2.5 dB cut in 1.5–3.5 kHz presence band
-                        duck_depth = 1.0 - 10.0 ** (-2.5 / 20.0)
-                        cut_env = (duck_depth * activity).astype(np.float64)
-                        nyq = 0.5 * sample_rate
-                        lo, hi = 1500.0 / nyq, min(0.95, 3500.0 / nyq)
-                        if 0.0 < lo < hi:
-                            sos = butter(2, [lo, hi], btype="bandpass", output="sos")
-                            a_tail = processed[:, duck_start_f:duck_end_f]
-                            presence = sosfiltfilt(sos, a_tail, axis=1)
-                            processed[:, duck_start_f:duck_end_f] = a_tail - presence * cut_env[np.newaxis, :]
-                            add_unique_note(
-                                notes,
-                                "Applied gentle 2.5 dB presence-band (1.5-3.5 kHz) ducking on Song A vocal tail.",
-                            )
             except Exception:
                 pass
+
+        # Song C Mashup call-and-response: carve Song B `other` (chords/synths) whenever Song A vocals sing.
+        if (
+            mashup_active
+            and str(automation.source).lower() == "b"
+            and str(automation.stem).lower() == "other"
+            and sources["a"][1]
+            and "vocals" in sources["a"][1]
+        ):
+            try:
+                a_voc = resolve("a", "vocals").samples
+                c_start_b = max(0, int(round(t_intro_rel * sample_rate)))
+                c_end_b = min(available, int(round(t_impact_rel * sample_rate)))
+                seg_len = c_end_b - c_start_b
+                if seg_len > 64:
+                    a_seg_s = win_s + c_start_b
+                    a_seg_e = min(a_voc.shape[1], a_seg_s + seg_len)
+                    ducked = _apply_band_duck(
+                        processed[:, c_start_b:c_end_b],
+                        a_voc[:, a_seg_s:a_seg_e],
+                        sample_rate,
+                        lo_hz=400.0,
+                        hi_hz=4000.0,
+                        max_duck_db=3.5,
+                        floor_rms=0.015,
+                        range_rms=0.10,
+                    )
+                    if ducked is not None:
+                        processed = processed.copy()
+                        processed[:, c_start_b:c_end_b] = ducked
+                        add_unique_note(
+                            notes,
+                            "Song C Mashup: carved Song B 'other' midrange (400-4000 Hz) around Song A vocals.",
+                        )
+            except Exception:
+                pass
+
         if str(automation.source).lower() == "b":
             comp_db = float(plan.metadata.get("loudness_compensation_db", 0.0) or 0.0)
             if abs(comp_db) > 0.01:
                 comp_lin = 10.0 ** (comp_db / 20.0)
                 comp_env = np.ones(available, dtype=np.float64)
-                win_len = min(available, int(round(plan.duration_s * sample_rate)))
-                if win_len > 0:
-                    ramp_len = min(max(16, win_len // 2), win_len)
-                    comp_env[:win_len] = comp_lin
+                c_win_len = min(available, int(round(plan.duration_s * sample_rate)))
+                if c_win_len > 0:
+                    ramp_len = min(max(16, c_win_len // 2), c_win_len)
+                    comp_env[:c_win_len] = comp_lin
                     t_ramp = np.arange(ramp_len, dtype=np.float64) / ramp_len
                     fade = 0.5 * (1.0 + np.cos(np.pi * t_ramp))
-                    comp_env[win_len - ramp_len : win_len] = 1.0 + (comp_lin - 1.0) * fade
+                    comp_env[c_win_len - ramp_len : c_win_len] = 1.0 + (comp_lin - 1.0) * fade
                 stem_gain_env = stem_gain_env * comp_env
 
         output[
             :, offset_frames : offset_frames + available
         ] += processed[:, :available] * stem_gain_env[np.newaxis, :]
 
-    # Everything added on top of the stems is tracked so it can ring past the window.
-    pre_extras = output.copy()
-    extras = None
+    # Window-scoped extras buffer: avoids copying two full-length float64 tracks in RAM.
+    extras_end = min(total_frames, win_e + int(round(8.0 * sample_rate)))
+    extras_win = np.zeros((song_a.channels, max(0, extras_end - win_s)), dtype=np.float64)
 
-    # Inject bespoke synthesized transitional elements for Studio Remix (Song C)
+    def _add_extra(asset: np.ndarray, abs_start_frame: int) -> None:
+        if extras_win.shape[1] == 0 or asset.size == 0:
+            return
+        abs_e = abs_start_frame + asset.shape[1]
+        clip_s = max(win_s, abs_start_frame)
+        clip_e = min(extras_end, abs_e)
+        if clip_e <= clip_s:
+            return
+        src_s = clip_s - abs_start_frame
+        src_e = clip_e - abs_start_frame
+        dst_s = clip_s - win_s
+        dst_e = clip_e - win_s
+        extras_win[:, dst_s:dst_e] += asset[:, src_s:src_e]
+
+    # Inject bespoke synthesized transitional elements for Studio Remix / Song C Mashup.
     if plan.metadata.get("studio_remix") and not plan.metadata.get("degraded", False):
-        t_impact_rel = float(plan.metadata.get("t_impact_s", plan.duration_s * (2.0 / 3.0)))
-        t_intro_rel = float(plan.metadata.get("t_intro_s", t_impact_rel * 0.5))
-        t_breath_rel = float(plan.metadata.get("t_breath_s", max(0.0, t_impact_rel - 0.25)))
         impact_frame = int(round((plan.start_time_s + t_impact_rel) * sample_rate))
+        intro_frame = int(round((plan.start_time_s + t_intro_rel) * sample_rate))
+        breath_frame = int(round((plan.start_time_s + t_breath_rel) * sample_rate))
+
+        # True DJ breath air-pocket on the dry stems right before Beat 1 of Song B's drop.
+        if mashup_active and impact_frame > breath_frame:
+            max_breath_frames = int(round(min(0.45, 0.75 * beat_pre_s) * sample_rate))
+            pocket_start = max(win_s, impact_frame - max_breath_frames, breath_frame)
+            if _apply_dj_breath_pocket(output, sample_rate, pocket_start, impact_frame, dip_db=9.0, hpf_hz=280.0):
+                add_unique_note(
+                    notes,
+                    "Song C Mashup: carved pre-drop DJ breath pocket (280 Hz HPF, -9 dB) before impact downbeat.",
+                )
 
         if enable_generative_assets:
             # 1. Reverse Crash Cymbal Swell into impact (scaled dynamically to bpm_pre)
@@ -695,15 +990,12 @@ def render_plan(
                     duration_s=crash_dur, sr=sample_rate, level_db=crash_db
                 )
                 rev_crash = _declick(rev_crash, sample_rate)
-                crash_len = rev_crash.shape[1]
-                crash_start = max(0, impact_frame - crash_len)
-                crash_avail = min(crash_len, total_frames - crash_start)
-                if crash_avail > 0:
-                    output[:, crash_start : crash_start + crash_avail] += rev_crash[:, :crash_avail]
+                crash_start = max(win_s, impact_frame - rev_crash.shape[1])
+                _add_extra(rev_crash, crash_start)
             except Exception:
                 pass
 
-            # 2. Sub-Bass 808 Slam at impact downbeat (only when Song B's low end is free)
+            # 2. Sub-Bass 808 Slam at impact downbeat (or constant-power high-band air echo fallback)
             try:
                 b_low_end_free = True
                 b_stems_check = sources["b"][1]
@@ -715,6 +1007,7 @@ def render_plan(
                     if b_end_f > b_start_f:
                         b_rms = float(np.sqrt(np.mean(b_bass[:, b_start_f:b_end_f] ** 2)))
                         b_low_end_free = b_rms < 0.05  # ~ -26 dBFS
+
                 if b_low_end_free:
                     root_pc = int(plan.metadata.get("bass_root_b", 2))
                     sub_db = _feat_float("sub_808_level_db", -3.0)
@@ -722,51 +1015,38 @@ def render_plan(
                         duration_s=1.8, sr=sample_rate, root_pitch_class=root_pc, level_db=sub_db
                     )
                     sub_808 = _declick(sub_808, sample_rate)
-                    sub_len = sub_808.shape[1]
-                    sub_avail = min(sub_len, total_frames - impact_frame)
-                    if sub_avail > 0 and impact_frame >= 0:
-                        output[:, impact_frame : impact_frame + sub_avail] += sub_808[:, :sub_avail]
+                    _add_extra(sub_808, impact_frame)
                 else:
                     add_unique_note(notes, "Skipped 808 sub-bass slam: Song B low end is occupied.")
-                    # Non-low-end fallback: subtle high-passed (>2.5 kHz) tempo-synced stereo air echo
-                    try:
-                        from scipy.signal import butter, sosfiltfilt
 
+                # Add constant-power air echo throw when 808 is skipped OR always in Mashup Mode to carry the DJ breath.
+                if (not b_low_end_free) or mashup_active:
+                    try:
                         a_stems_fb = sources["a"][1]
                         if a_stems_fb and "vocals" in a_stems_fb:
-                            fb_src = a_stems_fb["vocals"].samples
+                            fb_src = resolve("a", "vocals").samples
                         else:
                             fb_src = resolve("a", MIX_STEM).samples
-                        beat_s = 60.0 / max(float(bpm_pre), 40.0)
                         phrase_len = min(
                             fb_src.shape[1],
-                            int(round(np.clip(beat_s, 0.25, 0.9) * sample_rate)),
+                            int(round(np.clip(beat_pre_s, 0.25, 0.85) * sample_rate)),
                         )
-                        src_end = min(fb_src.shape[1], max(phrase_len, impact_frame))
-                        src_start = max(0, src_end - phrase_len)
-                        if src_end - src_start > 64:
-                            tail = fb_src[:, src_start:src_end].astype(np.float64, copy=True)
-                            nyq = 0.5 * sample_rate
-                            hp_cut = min(0.92, 2500.0 / nyq)
-                            sos_hp = butter(4, hp_cut, btype="highpass", output="sos")
-                            air = sosfiltfilt(sos_hp, tail, axis=1)
-                            tap_delay = max(1, int(round(0.5 * beat_s * sample_rate)))
-                            total_echo = phrase_len + 3 * tap_delay
-                            echo = np.zeros((2, total_echo), dtype=np.float64)
-                            for tap_idx, (gain_lin, pan_l, pan_r) in enumerate(
-                                ((0.22, 0.9, 0.45), (0.14, 0.45, 0.9), (0.08, 0.7, 0.7))
-                            ):
-                                pos = tap_idx * tap_delay
-                                echo[0, pos : pos + phrase_len] += air[0] * (gain_lin * pan_l)
-                                echo[1, pos : pos + phrase_len] += air[1] * (gain_lin * pan_r)
-                            echo = _declick(echo.astype(np.float32), sample_rate)
-                            echo_avail = min(echo.shape[1], total_frames - impact_frame)
-                            if echo_avail > 0 and impact_frame >= 0:
-                                output[:, impact_frame : impact_frame + echo_avail] += echo[:, :echo_avail]
-                                add_unique_note(
-                                    notes,
-                                    "Added high-band (>2.5 kHz) stereo air echo fallback: Song B low end is occupied.",
-                                )
+                        search_start = max(0, intro_frame)
+                        search_end = min(fb_src.shape[1], max(search_start + phrase_len, breath_frame))
+                        src_s, src_e = _find_loudest_phrase_window(fb_src, search_start, search_end, phrase_len)
+                        echo = _constant_power_air_echo(
+                            fb_src[:, src_s:src_e], sample_rate, bpm_pre, song_a.channels
+                        )
+                        if echo is not None:
+                            throw_frame = breath_frame if mashup_active else impact_frame
+                            # Route through ghost_tails so the echo floats cleanly past the DJ breath & glue.
+                            ghost_tails.append(
+                                (echo.astype(np.float64), throw_frame, max(0, total_frames - throw_frame))
+                            )
+                            add_unique_note(
+                                notes,
+                                "Added constant-power (>2.5 kHz) stereo air echo vocal throw.",
+                            )
                     except Exception:
                         pass
             except Exception:
@@ -780,98 +1060,153 @@ def render_plan(
                     duration_s=riser_dur, sr=sample_rate, level_db=riser_db, sidechain_bpm=bpm_pre
                 )
                 riser = _declick(riser, sample_rate)
-                riser_start = int(round((plan.start_time_s + t_intro_rel) * sample_rate))
-                riser_avail = min(riser.shape[1], total_frames - riser_start)
-                if riser_avail > 0 and riser_start >= 0:
-                    output[:, riser_start : riser_start + riser_avail] += riser[:, :riser_avail]
+                _add_extra(riser, intro_frame)
             except Exception:
                 pass
 
-        # 4. Syncopated Vocal Chops from RESOLVING PHRASE ONLY (keyed to post-impact grid)
+        # 4. Syncopated Vocal Chops:
+        #    - Mashup Mode: play in the second half of the pre-drop bridge [chop_start, breath_frame]
+        #      so Song B's drop at impact_frame hits clean and uncrowded.
+        #    - Legacy Studio Remix: keep post-impact resolving phrase behavior.
         if enable_vocal_chops:
             try:
                 a_stems = sources["a"][1]
                 if a_stems and "vocals" in a_stems:
-                    raw_voc = a_stems["vocals"].samples
-                    launchpad_frame = int(round((plan.start_time_s + t_impact_rel) * sample_rate))
-                    vocal_tail_start = max(0, launchpad_frame - int(0.5 * sample_rate))
-                    vocal_tail = raw_voc[:, vocal_tail_start:]
-                    res_dur = max(0.5, plan.duration_s - t_impact_rel)
+                    raw_voc = resolve("a", "vocals").samples
                     chop_db = _feat_float("vocal_chop_level_db", -6.0)
-                    chops = generate_vocal_chops(
-                        vocal_tail, sr=sample_rate, bpm=bpm_post, duration_s=res_dur, level_db=chop_db
-                    )
-                    chops = _declick(chops, sample_rate)
-                    chops_avail = min(chops.shape[1], total_frames - impact_frame)
-                    if chops_avail > 0 and impact_frame >= 0:
-                        output[:, impact_frame : impact_frame + chops_avail] += chops[:, :chops_avail]
+                    if mashup_active and (t_breath_rel - t_intro_rel) >= 0.75:
+                        bridge_mid_s = t_intro_rel + 0.5 * (t_breath_rel - t_intro_rel)
+                        chop_start_f = int(round((plan.start_time_s + bridge_mid_s) * sample_rate))
+                        chop_dur_s = max(0.5, t_breath_rel - bridge_mid_s)
+                        phrase_len = min(raw_voc.shape[1], int(round(max(1.0, 4.0 * beat_pre_s) * sample_rate)))
+                        src_s, src_e = _find_loudest_phrase_window(raw_voc, win_s, chop_start_f, phrase_len)
+                        vocal_src = raw_voc[:, src_s:src_e]
+                        if 0.05 <= abs(mashup_pitch_semitones) <= 2.0 and vocal_src.shape[1] >= 256:
+                            vocal_src = _pitch_shift_vocal_semitones(vocal_src, sample_rate, mashup_pitch_semitones)
+                        chops = generate_vocal_chops(
+                            vocal_src, sr=sample_rate, bpm=bpm_pre, duration_s=chop_dur_s, level_db=chop_db - 2.0
+                        )
+                        chops = _declick(chops, sample_rate, fade_in_s=0.008, fade_out_s=0.04)
+                        max_len = max(0, breath_frame - chop_start_f)
+                        _add_extra(chops[:, :max_len], chop_start_f)
+                        add_unique_note(
+                            notes,
+                            "Song C Mashup: injected pre-drop call-and-response vocal chops locked to bridge grid.",
+                        )
+                    else:
+                        vocal_tail_start = max(0, impact_frame - int(0.5 * sample_rate))
+                        vocal_tail = raw_voc[:, vocal_tail_start:]
+                        res_dur = max(0.5, plan.duration_s - t_impact_rel)
+                        chops = generate_vocal_chops(
+                            vocal_tail, sr=sample_rate, bpm=bpm_post, duration_s=res_dur, level_db=chop_db
+                        )
+                        chops = _declick(chops, sample_rate)
+                        _add_extra(chops, impact_frame)
             except Exception:
                 pass
 
-        # 5. Half-Time Drum Re-grooving pocket during post-impact bridge (keyed to post-impact grid)
+        # 5. Half-Time Drum Re-grooving pocket:
+        #    - Mashup Mode: build the Song C rhythmic pocket BEFORE impact [intro_frame, breath_frame].
+        #    - Legacy Studio Remix: keep post-impact pocket behavior.
         if enable_drum_regroove:
             try:
                 b_stems = sources["b"][1]
                 if b_stems and "drums" in b_stems:
-                    raw_drums = b_stems["drums"].samples
-                    pocket_dur = min(8.0, max(1.0, plan.duration_s - t_impact_rel))
-                    regrooved = regroove_drums_half_time(
-                        raw_drums, sr=sample_rate, bpm=bpm_post, duration_s=pocket_dur
-                    )
-                    regrooved = _declick(regrooved, sample_rate)
+                    raw_drums = resolve("b", "drums").samples
+                    cue_f_b = int(round(cue_offset_b_s * sample_rate))
+                    drums_from_cue = raw_drums[:, cue_f_b:] if cue_f_b < raw_drums.shape[1] else raw_drums
                     from scipy import signal
+
                     sos_hp = signal.butter(
                         2, min(100.0, sample_rate * 0.45) / (0.5 * sample_rate), btype="highpass", output="sos"
                     )
-                    regrooved = signal.sosfilt(sos_hp, regrooved.astype(np.float64), axis=1).astype(np.float32)
-                    pocket_avail = min(regrooved.shape[1], total_frames - impact_frame)
                     regroove_gain = _feat_float("regroove_gain", 1.0)
-                    if pocket_avail > 0 and impact_frame >= 0:
-                        output[:, impact_frame : impact_frame + pocket_avail] += (
-                            regrooved[:, :pocket_avail] * regroove_gain
+                    if mashup_active and (t_breath_rel - t_intro_rel) >= 1.0:
+                        pocket_dur = min(8.0, t_breath_rel - t_intro_rel)
+                        regrooved = regroove_drums_half_time(
+                            drums_from_cue, sr=sample_rate, bpm=bpm_pre, duration_s=pocket_dur
                         )
+                        regrooved = _declick(regrooved, sample_rate, fade_in_s=0.015, fade_out_s=0.04)
+                        regrooved = signal.sosfilt(sos_hp, regrooved.astype(np.float64), axis=1).astype(np.float32)
+                        max_len = max(0, breath_frame - intro_frame)
+                        _add_extra(regrooved[:, :max_len] * (regroove_gain * 0.85), intro_frame)
+                        add_unique_note(
+                            notes,
+                            "Song C Mashup: anchored half-time drum groove inside pre-drop bridge pocket.",
+                        )
+                    else:
+                        pocket_dur = min(8.0, max(1.0, plan.duration_s - t_impact_rel))
+                        regrooved = regroove_drums_half_time(
+                            raw_drums, sr=sample_rate, bpm=bpm_post, duration_s=pocket_dur
+                        )
+                        regrooved = _declick(regrooved, sample_rate)
+                        regrooved = signal.sosfilt(sos_hp, regrooved.astype(np.float64), axis=1).astype(np.float32)
+                        _add_extra(regrooved * regroove_gain, impact_frame)
             except Exception:
                 pass
 
-        extras = output - pre_extras
+        # Sum in-window synthesized extras into output before Master Bus Glue.
+        if win_len > 0:
+            output[:, win_s:win_e] += extras_win[:, :win_len]
 
-        # 6. Apply Master Bus VCA Glue Compressor & Brickwall Limiter ONLY inside the transition window
-        if enable_master_glue:
+        # 6. Shared Studio Room Ambience (Mashup Mode) + Master Bus VCA Glue inside transition window
+        if enable_master_glue and win_len > 0:
             try:
-                glue_s = max(0, int(round(plan.start_time_s * sample_rate)))
-                glue_e = min(total_frames, int(round((plan.start_time_s + plan.duration_s) * sample_rate)))
-                if glue_e > glue_s:
-                    dry_win = output[:, glue_s:glue_e].copy()
-                    wet_win = process_master_bus_glue_numpy(
-                        dry_win, sr=sample_rate, threshold_db=-12.0, ratio=1.5, ceiling_dbfs=-0.5
-                    )
-                    output[:, glue_s:glue_e] = _blend_effect_edges(
-                        dry_win, wet_win, sample_rate,
-                        at_start=(glue_s > 0), at_end=(glue_e < total_frames),
-                        crossfade_ms=edge_xfade_ms,
-                    )
+                dry_win = output[:, win_s:win_e].copy()
+                glue_input = dry_win
+                if mashup_active and enable_fdn_freeze:
+                    try:
+                        room_wet = process_fdn_freeze_numpy(
+                            dry_win.astype(np.float32),
+                            sr=sample_rate,
+                            freeze_start_sample=None,
+                            freeze_end_sample=None,
+                            feedback_gain=0.42,
+                            wet_mix=0.08,
+                            dry_mix=1.0,
+                        )
+                        glue_input = room_wet.astype(np.float64)
+                    except Exception:
+                        glue_input = dry_win
+
+                wet_win = process_master_bus_glue_numpy(
+                    glue_input, sr=sample_rate, threshold_db=-12.0, ratio=1.5, ceiling_dbfs=-0.5
+                )
+                output[:, win_s:win_e] = _blend_effect_edges(
+                    dry_win,
+                    wet_win,
+                    sample_rate,
+                    at_start=(win_s > 0),
+                    at_end=(win_e < total_frames),
+                    crossfade_ms=edge_xfade_ms,
+                )
             except Exception:
                 pass
 
-    if extras is None:
-        extras = np.zeros_like(output)
-
-    # Post-Glue Ghost Bus: inject wet freeze tails at calibrated ghost_gain so they survive limiting
+    # Post-Glue Ghost Bus: inject wet freeze tails & vocal throws so they survive glue and ring cleanly.
     if enable_fdn_freeze and ghost_tails:
         ghost_gain = _feat_float("ghost_tail_gain", 0.7)
         for wet_tail, offset_f, avail in ghost_tails:
-            if avail > 0:
-                tail_avail = min(wet_tail.shape[1], avail)
-                if tail_avail > 0:
-                    output[:, offset_f : offset_f + tail_avail] += wet_tail[:, :tail_avail] * ghost_gain
-                    extras[:, offset_f : offset_f + tail_avail] += wet_tail[:, :tail_avail] * ghost_gain
+            if avail <= 0:
+                continue
+            tail_avail = min(wet_tail.shape[1], avail)
+            if tail_avail <= 0:
+                continue
+            abs_s = max(win_s, offset_f)
+            abs_e = min(extras_end, offset_f + tail_avail)
+            if abs_e <= abs_s:
+                continue
+            src_s = abs_s - offset_f
+            src_e = abs_e - offset_f
+            scaled = wet_tail[:, src_s:src_e] * ghost_gain
+            extras_win[:, abs_s - win_s : abs_e - win_s] += scaled
+            in_win_e = min(abs_e, win_e)
+            if in_win_e > abs_s:
+                output[:, abs_s:in_win_e] += scaled[:, : in_win_e - abs_s]
 
     # Seam integrity: copy untouched source A before the transition window and
     # untouched source B after the transition window so audio outside the window
     # nulls sample-exactly against the source mixes (even with imperfect stems).
-    win_s = max(0, min(total_frames, int(round(plan.start_time_s * sample_rate))))
-    win_e = max(win_s, min(total_frames, int(round((plan.start_time_s + plan.duration_s) * sample_rate))))
-    win_len = win_e - win_s
     warp_ratio_b_meta = float(plan.metadata.get("warp_ratio_b", 1.0) or 1.0)
     b_src_window_frames = win_len
     if enable_tempo_lock and abs(warp_ratio_b_meta - 1.0) > 0.005 and win_len > 0:
@@ -883,6 +1218,7 @@ def render_plan(
         warp_map_tail = PiecewiseWarpMap(plan.duration_s, warp_ratio_b_meta, float(hold_end_s))
         b_src_window_frames = warp_map_tail.source_frames_consumed(sample_rate)
     b_tail_start = int(round(cue_offset_b_s * sample_rate)) + b_src_window_frames
+
     if win_len > 1:
         res_fade_len = min(int(round(0.25 * sample_rate)), win_len // 2)
         if res_fade_len >= 2:
@@ -897,7 +1233,9 @@ def render_plan(
                         sum_a[:, : st.shape[1]] += st
                     res_a = a_mix_buf.samples[:, win_s : win_s + avail_a] - sum_a
                     if float(np.max(np.abs(res_a))) > 1e-9:
-                        w_a = 0.5 * (1.0 + np.cos(np.pi * np.arange(avail_a, dtype=np.float64) / max(1, avail_a - 1)))
+                        w_a = 0.5 * (
+                            1.0 + np.cos(np.pi * np.arange(avail_a, dtype=np.float64) / max(1, avail_a - 1))
+                        )
                         output[:, win_s : win_s + avail_a] += res_a * w_a[np.newaxis, :]
 
             b_stem_autos = [au for au in plan.automations if au.source == "b" and au.stem != MIX_STEM]
@@ -913,7 +1251,9 @@ def render_plan(
                         sum_b[:, : st.shape[1]] += st
                     res_b = b_mix_buf.samples[:, b_res_start_src : b_res_start_src + avail_b] - sum_b
                     if float(np.max(np.abs(res_b))) > 1e-9:
-                        w_b = 0.5 * (1.0 - np.cos(np.pi * np.arange(avail_b, dtype=np.float64) / max(1, avail_b - 1)))
+                        w_b = 0.5 * (
+                            1.0 - np.cos(np.pi * np.arange(avail_b, dtype=np.float64) / max(1, avail_b - 1))
+                        )
                         out_start = win_e - avail_b
                         output[:, out_start:win_e] += res_b * w_b[np.newaxis, :]
 
@@ -928,29 +1268,24 @@ def render_plan(
         if copy_b > 0:
             output[:, win_e : win_e + copy_b] = b_mix_buf.samples[:, b_tail_start : b_tail_start + copy_b]
 
-    output[:, win_e:] += extras[:, win_e:]
+    post_extras = extras_win[:, win_len:]
+    if post_extras.shape[1] > 0:
+        output[:, win_e : win_e + post_extras.shape[1]] += post_extras
 
     applied_window_gain_db = 0.0
-    # Look-ahead peak limiter on processed audio only; untouched source is never changed.
-    # One contiguous region: the window plus any tail that rings past it.
-    tail_idx = np.flatnonzero(np.any(extras[:, win_e:] != 0.0, axis=0))
+    tail_idx = np.flatnonzero(np.any(post_extras != 0.0, axis=0))
     region_e = win_e + (int(tail_idx[-1]) + 1 if tail_idx.size else 0)
-    processed_mask = np.zeros(output.shape[1], dtype=bool)
-    processed_mask[win_s:region_e] = True
     if cfg.render.prevent_clipping and win_e > win_s:
-        ceiling = cfg.render.peak_ceiling
-        ceiling = min(ceiling, float(10.0 ** (-1.0 / 20.0)))  # -1 dBTP
+        ceiling = min(cfg.render.peak_ceiling, float(10.0 ** (-1.0 / 20.0)))  # -1 dBTP
         region = output[:, win_s:region_e]
         if true_peak_envelope(region).max(initial=0.0) > ceiling:
             gain = true_peak_gain(region, sample_rate, ceiling)
-            # Return to unity at both edges so the seams cannot step.
             edge = min(int(round(0.005 * sample_rate)), gain.size // 2)
             if edge > 1:
                 ramp = 0.5 * (1.0 - np.cos(np.pi * np.arange(edge) / edge))
                 gain[:edge] = 1.0 - (1.0 - gain[:edge]) * ramp
                 gain[-edge:] = 1.0 - (1.0 - gain[-edge:]) * ramp[::-1]
             region *= gain
-            # Safety clamp for the few samples inside the edge ramps.
             np.clip(region, -ceiling, ceiling, out=region)
             applied_window_gain_db = float(20.0 * np.log10(gain.min()))
             add_unique_note(

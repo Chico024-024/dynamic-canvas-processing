@@ -208,3 +208,149 @@ def compose_optimal_bridge(
     assert best_plan is not None
     return best_plan
 
+
+
+# ---------------------------------------------------------------------------
+# Song C Mashup Mode confidence gate & accompaniment-swap gain profiles
+# ---------------------------------------------------------------------------
+
+from dataclasses import dataclass as _dataclass
+
+
+@_dataclass(frozen=True)
+class MashupDecision:
+    enabled: bool
+    pitch_shift_semitones: float
+    reason: str
+
+
+def shortest_semitone_delta(root_pc_a: int, root_pc_b: int) -> int:
+    """Minimal signed semitone shift (-6..+6) to move Song A's tonal center onto Song B's."""
+    delta = (int(root_pc_b) - int(root_pc_a)) % 12
+    return delta - 12 if delta > 6 else delta
+
+
+def evaluate_mashup_gate(
+    *,
+    has_real_stems: bool,
+    warp_ratio_b: float,
+    root_pc_a: int | None,
+    root_pc_b: int | None,
+    song_a_vocal_rms_in_bridge: float,
+    max_warp_pct: float = 0.10,
+    max_semitones: int = 2,
+    min_vocal_rms: float = 0.018,
+) -> MashupDecision:
+    """Decide whether to engage Accompaniment-Swapped Vocal-Over-Beat Song C Mashup Mode."""
+    if not has_real_stems:
+        return MashupDecision(False, 0.0, "Fallback: requires isolated 4-stem separation.")
+    if abs(warp_ratio_b - 1.0) > max_warp_pct:
+        return MashupDecision(
+            False,
+            0.0,
+            f"Fallback: tempo warp ({warp_ratio_b:.3f}) exceeds {max_warp_pct:.0%}.",
+        )
+    if song_a_vocal_rms_in_bridge < min_vocal_rms:
+        return MashupDecision(
+            False,
+            0.0,
+            "Fallback: Song A bridge window has insufficient vocal energy.",
+        )
+
+    semi = 0
+    if root_pc_a is not None and root_pc_b is not None:
+        semi = shortest_semitone_delta(root_pc_a, root_pc_b)
+        if abs(semi) > max_semitones:
+            return MashupDecision(
+                False,
+                0.0,
+                f"Fallback: key gap ({semi:+d} st) exceeds +-{max_semitones} st natural vocal range.",
+            )
+
+    return MashupDecision(
+        True,
+        float(semi),
+        f"Engaged Song C Mashup Mode (vocal pitch-lock {semi:+d} st, warp {warp_ratio_b:.3f}).",
+    )
+
+
+def build_mashup_gain_profiles(
+    *,
+    duration_s: float,
+    t_intro_s: float,
+    t_breath_s: float,
+    t_impact_s: float,
+    floor_db: float = -60.0,
+) -> dict[tuple[str, str], list[tuple[float, float]]]:
+    """Return `(time_s, gain_db)` breakpoints for all 8 stems implementing accompaniment swap.
+
+    Timeline:
+    - [0.0 -> t_intro_s]      : Song A exits its rhythm section; Song B drums sneak in.
+    - [t_intro_s -> t_breath] : SONG C MASHUP — Song A vocals float solo over Song B drums/bass/other.
+    - [t_breath -> t_impact]  : DJ breath pocket (handled in stem_mix.py + air-echo throw).
+    - [t_impact -> duration]  : Full Song B drop (Song A fully cleared; Song B vocals slam in).
+    """
+    t0 = 0.0
+    t_swap = max(0.25, t_intro_s)
+    t_a_rhythm_out = min(t_breath_s, t_swap + 0.35 * (t_breath_s - t_swap))
+    t_b_vox_in = max(t_impact_s - 0.04, t_breath_s)
+    t_end = duration_s
+
+    return {
+        # --- Song A: strip accompaniment early, keep vocals front-and-center through the bridge ---
+        ("a", "drums"): [
+            (t0, 0.0),
+            (t_swap * 0.85, -3.0),
+            (t_a_rhythm_out, floor_db),
+            (t_end, floor_db),
+        ],
+        ("a", "bass"): [
+            (t0, 0.0),
+            (t_swap * 0.80, -6.0),
+            (t_swap, floor_db),
+            (t_end, floor_db),
+        ],
+        ("a", "other"): [
+            (t0, 0.0),
+            (t_swap, -4.0),
+            (t_breath_s, -16.0),
+            (t_impact_s, floor_db),
+            (t_end, floor_db),
+        ],
+        ("a", "vocals"): [
+            (t0, 0.0),
+            (t_swap, 0.5),
+            (t_breath_s, -1.0),
+            (t_impact_s, floor_db),
+            (t_end, floor_db),
+        ],
+        # --- Song B: groove & chords carry Song A's voice; vocals stay silent until impact drop ---
+        ("b", "drums"): [
+            (t0, floor_db),
+            (t_swap * 0.75, -10.0),
+            (t_swap, -1.5),
+            (t_breath_s, -1.0),
+            (t_impact_s, 0.0),
+            (t_end, 0.0),
+        ],
+        ("b", "bass"): [
+            (t0, floor_db),
+            (t_swap, -4.0),
+            (t_breath_s, -4.0),
+            (t_impact_s, 0.0),
+            (t_end, 0.0),
+        ],
+        ("b", "other"): [
+            (t0, floor_db),
+            (t_swap, -5.0),
+            (t_breath_s, -3.0),
+            (t_impact_s, 0.0),
+            (t_end, 0.0),
+        ],
+        ("b", "vocals"): [
+            (t0, floor_db),
+            (t_b_vox_in, floor_db),
+            (t_impact_s, 0.0),
+            (t_end, 0.0),
+        ],
+    }
