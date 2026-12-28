@@ -1466,8 +1466,12 @@ class StudioRemixStrategy:
 
         floor_db = context.config.transition.fade_floor_db
 
-        # Evaluate Song C Mashup Mode confidence gate (requires real 4-stem separation)
-        from .composer import build_mashup_gain_profiles, evaluate_mashup_gate
+        # Evaluate Song C bridge archetype via stem-isolated harmonic key detection (Rule of 3)
+        from .harmonic_pivot import (
+            build_archetype_gain_profiles,
+            detect_stem_window_key,
+            select_bridge_archetype,
+        )
 
         required_stems = ("drums", "bass", "other", "vocals")
         label_a = (getattr(context.stems_a, "source_label", "") or "").lower() if context.stems_a else ""
@@ -1491,51 +1495,45 @@ class StudioRemixStrategy:
                 seg = voc_buf.samples[:, s_idx:e_idx]
                 song_a_voc_rms = float(np.sqrt(np.mean(seg.astype(np.float64) ** 2)))
 
-        root_pc_a = None
-        root_pc_b = None
-        if composed_plan is not None:
-            if hasattr(composed_plan, "launchpad_phrase_a"):
-                root_pc_a = getattr(composed_plan.launchpad_phrase_a, "bass_root_pc", None)
-            if hasattr(composed_plan, "impact_phrase_b"):
-                root_pc_b = getattr(composed_plan.impact_phrase_b, "bass_root_pc", None)
-
-        # Window-local key analysis (falls back to phrase/global key if confidence < 0.25)
-        try:
-            from ..analysis.basic import analyze_window_key, key_name_to_pitch_class
-
-            _ka, _cama, conf_a, pc_a = analyze_window_key(
-                context.song_a, bridge_start_a, bridge_start_a + max(1.0, t_impact)
-            )
-            if pc_a is not None and conf_a >= 0.25:
-                root_pc_a = pc_a
-            elif root_pc_a is None and context.analysis_a and context.analysis_a.key:
-                root_pc_a = key_name_to_pitch_class(context.analysis_a.key)
-
-            _kb, _camb, conf_b, pc_b = analyze_window_key(
-                context.song_b, cue_offset_b_s, cue_offset_b_s + max(1.0, duration)
-            )
-            if pc_b is not None and conf_b >= 0.25:
-                root_pc_b = pc_b
-            elif root_pc_b is None and context.analysis_b and context.analysis_b.key:
-                root_pc_b = key_name_to_pitch_class(context.analysis_b.key)
-        except Exception:
-            pass
-
-        mashup_decision = evaluate_mashup_gate(
+        key_a = detect_stem_window_key(
+            context.stems_a,
+            context.song_a,
+            bridge_start_a,
+            bridge_start_a + max(1.0, t_impact),
+            global_key=(context.analysis_a.key if context.analysis_a else None),
+            global_conf=(context.analysis_a.key_confidence if context.analysis_a else 0.0),
+        )
+        key_b = detect_stem_window_key(
+            context.stems_b,
+            context.song_b,
+            cue_offset_b_s,
+            cue_offset_b_s + max(1.0, duration),
+            global_key=(context.analysis_b.key if context.analysis_b else None),
+            global_conf=(context.analysis_b.key_confidence if context.analysis_b else 0.0),
+        )
+        bridge_decision = select_bridge_archetype(
             has_real_stems=has_real_stems,
             warp_ratio_b=warp_ratio_b,
-            root_pc_a=root_pc_a,
-            root_pc_b=root_pc_b,
-            song_a_vocal_rms_in_bridge=song_a_voc_rms,
+            key_a=key_a,
+            key_b=key_b,
+            song_a_vocal_rms=song_a_voc_rms,
         )
+        if bridge_decision.archetype == "vocal_over_beat":
+            mashup_pitch_target = (
+                "instrumental_b" if abs(bridge_decision.pitch_shift_semitones) == 1.0
+                else ("vocal_a" if abs(bridge_decision.pitch_shift_semitones) > 0.0 else "none")
+            )
+        else:
+            mashup_pitch_target = "none"
 
-        # Ensure mashup DJ breath pocket has room when mashup mode engages
-        if mashup_decision.enabled and (t_impact - t_breath) < 0.05 and (t_impact - t_intro) >= 0.4:
+        # Ensure mashup DJ breath pocket has room when either Tier A or Tier B engages
+        if bridge_decision.mashup_mode and (t_impact - t_breath) < 0.05 and (t_impact - t_intro) >= 0.4:
             mashup_breath_s = min(0.32, 0.5 * (60.0 / max(40.0, grid_bpm_pre)))
             t_breath = max(t_intro + 0.05, t_impact - mashup_breath_s)
 
-        if mashup_decision.enabled:
-            raw_profiles = build_mashup_gain_profiles(
+        if bridge_decision.mashup_mode:
+            raw_profiles = build_archetype_gain_profiles(
+                archetype=bridge_decision.archetype,
                 duration_s=duration,
                 t_intro_s=t_intro,
                 t_breath_s=t_breath,
@@ -1594,7 +1592,7 @@ class StudioRemixStrategy:
                             effects=effects,
                         )
                     )
-            reasoning.append(mashup_decision.reason)
+            reasoning.append(bridge_decision.reason)
         else:
             # Build automations following the adaptive Producer Matrix
             automations = self._build_studio_remix_automations(
@@ -1660,10 +1658,11 @@ class StudioRemixStrategy:
 
         metadata = {
             "studio_remix": True,
-            "mashup_mode": bool(mashup_decision.enabled),
-            "mashup_pitch_shift_semitones": float(mashup_decision.pitch_shift_semitones),
-            "mashup_pitch_target": str(mashup_decision.pitch_target),
-            "mashup_reason": str(mashup_decision.reason),
+            "bridge_archetype": str(bridge_decision.archetype),
+            "mashup_mode": bool(bridge_decision.mashup_mode),
+            "mashup_pitch_shift_semitones": float(bridge_decision.pitch_shift_semitones),
+            "mashup_pitch_target": str(mashup_pitch_target),
+            "mashup_reason": str(bridge_decision.reason),
             "archetype": archetype,
             "transition_mode": transition_mode,
             "feasibility_score": round(feasibility_score, 4),

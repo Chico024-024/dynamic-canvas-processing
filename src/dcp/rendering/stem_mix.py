@@ -1089,6 +1089,17 @@ def render_plan(
     mashup_pitch_semitones = float(plan.metadata.get("mashup_pitch_shift_semitones", 0.0) or 0.0)
     if plan.metadata.get("studio_remix") and plan.metadata.get("mashup_reason"):
         add_unique_note(notes, str(plan.metadata["mashup_reason"]))
+    bridge_archetype = str(
+        plan.metadata.get("bridge_archetype")
+        or ("vocal_over_beat" if mashup_active else "standard")
+    )
+    is_pivot_mode = mashup_active and bridge_archetype == "percussive_harmonic_pivot"
+    from ..transitions.harmonic_pivot import calibrate_effect_level_db
+    a_ref_win = song_a.samples[:, max(0, win_s - int(round(2.0 * sample_rate))) : win_e]
+    b_ref_win = song_b.samples[:, cue_start_frames : min(song_b.frames, cue_start_frames + max(1, win_len))]
+    a_ref_rms = float(np.sqrt(np.mean(a_ref_win.astype(np.float64) ** 2))) if a_ref_win.size else 0.12
+    b_ref_rms = float(np.sqrt(np.mean(b_ref_win.astype(np.float64) ** 2))) if b_ref_win.size else 0.12
+    ref_rms = float(np.clip(0.5 * (a_ref_rms + b_ref_rms), 0.04, 0.35))
     raw_pitch_target = str(plan.metadata.get("mashup_pitch_target", "auto") or "auto").lower()
     if abs(mashup_pitch_semitones) < 0.05:
         mashup_pitch_target = "none"
@@ -1649,10 +1660,12 @@ def render_plan(
         if mashup_active and impact_frame > breath_frame:
             max_breath_frames = int(round(min(0.45, 0.75 * beat_pre_s) * sample_rate))
             pocket_start = max(win_s, impact_frame - max_breath_frames, breath_frame)
-            if _apply_dj_breath_pocket(output, sample_rate, pocket_start, impact_frame, dip_db=9.0, hpf_hz=280.0):
+            breath_dip = 7.0 if is_pivot_mode else 9.0
+            breath_hpf = 260.0 if is_pivot_mode else 280.0
+            if _apply_dj_breath_pocket(output, sample_rate, pocket_start, impact_frame, dip_db=breath_dip, hpf_hz=breath_hpf):
                 add_unique_note(
                     notes,
-                    "Song C Mashup: carved pre-drop DJ breath pocket (280 Hz HPF, -9 dB) before impact downbeat.",
+                    f"Song C Mashup: carved pre-drop DJ breath pocket ({int(breath_hpf)} Hz HPF, -{int(breath_dip)} dB) before impact downbeat.",
                 )
 
         # Upgrade 4: Song B Hook Tease — two subtle off-beat calls (-11 dB, -8 dB) before t_intro_s.
@@ -1722,7 +1735,7 @@ def render_plan(
         if enable_generative_assets:
             # 1. Reverse Crash Cymbal Swell into impact (scaled dynamically to bpm_pre)
             try:
-                crash_db = _feat_float("crash_level_db", -6.0)
+                crash_db = calibrate_effect_level_db(ref_rms, -7.0, max_db=-6.0)
                 bar_dur_pre = (60.0 / bpm_pre) * 4.0
                 crash_dur = min(t_impact_rel, max(0.75, bar_dur_pre * 0.5))
                 rev_crash = generate_reverse_crash(
@@ -1794,7 +1807,7 @@ def render_plan(
             # 3. Noise Riser during build-up (keyed to pre-impact grid & Song B root)
             try:
                 riser_dur = max(0.5, t_breath_rel - t_intro_rel)
-                riser_db = _feat_float("riser_level_db", -8.0)
+                riser_db = calibrate_effect_level_db(ref_rms, -12.0, max_db=-10.0)
                 root_pc_b = int(plan.metadata.get("bass_root_b", 2))
                 riser = generate_noise_riser(
                     duration_s=riser_dur,
@@ -1806,17 +1819,25 @@ def render_plan(
                 riser = _declick(riser, sample_rate)
                 _add_extra(riser, intro_frame)
                 if mashup_active and riser_dur >= 0.5:
+                    shimmer_db = calibrate_effect_level_db(ref_rms, -14.0, max_db=-12.0)
+                    if is_pivot_mode:
+                        t_mid_rel = t_intro_rel + 0.50 * max(0.2, t_breath_rel - t_intro_rel)
+                        shimmer_start_f = int(round((plan.start_time_s + t_mid_rel) * sample_rate))
+                        shimmer_dur = max(0.5, t_impact_rel - t_mid_rel)
+                    else:
+                        shimmer_start_f = intro_frame
+                        shimmer_dur = riser_dur
                     shimmer = generate_harmonic_shimmer_swell(
-                        duration_s=riser_dur,
+                        duration_s=shimmer_dur,
                         sr=sample_rate,
                         root_pitch_class=root_pc_b,
-                        level_db=-18.0,
+                        level_db=shimmer_db,
                     )
                     shimmer = _declick(shimmer, sample_rate, fade_in_s=0.05, fade_out_s=0.05)
-                    _add_extra(shimmer, intro_frame)
+                    _add_extra(shimmer, shimmer_start_f)
                     add_unique_note(
                         notes,
-                        f"Song C Mashup: layered key-locked harmonic shimmer swell (pc={root_pc_b}, -18 dB).",
+                        f"Song C Mashup: layered key-locked harmonic shimmer swell (pc={root_pc_b}, {shimmer_db:.1f} dB).",
                     )
             except Exception:
                 pass
@@ -1825,7 +1846,7 @@ def render_plan(
         #    - Mashup Mode: play in the second half of the pre-drop bridge [chop_start, breath_frame]
         #      so Song B's drop at impact_frame hits clean and uncrowded.
         #    - Legacy Studio Remix: keep post-impact resolving phrase behavior.
-        if enable_vocal_chops:
+        if enable_vocal_chops and not is_pivot_mode:
             try:
                 a_stems = sources["a"][1]
                 if a_stems and "vocals" in a_stems:
@@ -1874,7 +1895,7 @@ def render_plan(
         # 5. Half-Time Drum Re-grooving pocket:
         #    - Mashup Mode: build the Song C rhythmic pocket BEFORE impact [intro_frame, breath_frame].
         #    - Legacy Studio Remix: keep post-impact pocket behavior.
-        if enable_drum_regroove:
+        if enable_drum_regroove and not is_pivot_mode:
             try:
                 b_stems = sources["b"][1]
                 if b_stems and "drums" in b_stems:
