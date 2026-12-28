@@ -921,9 +921,21 @@ def apply_effect_spec_to_stem(
 def rendered_duration_s(
     song_a: AudioBuffer, song_b: AudioBuffer, plan: TransitionPlan
 ) -> float:
-    """Duration of the output timeline for a plan."""
-    cue_s = float(plan.metadata.get("cue_offset_b_s", 0.0) or 0.0)
-    remaining_b = max(0.0, song_b.duration_s - max(0.0, cue_s))
+    """Duration of the output timeline for a plan (warp-aware for Song B)."""
+    cue_s = max(0.0, float(plan.metadata.get("cue_offset_b_s", 0.0) or 0.0))
+    warp_ratio_b = float(plan.metadata.get("warp_ratio_b", 1.0) or 1.0)
+    if abs(warp_ratio_b - 1.0) > 0.005 and plan.duration_s > 0.0:
+        from ..transitions.warp_map import PiecewiseWarpMap, compute_drums_bass_silence_time_s
+
+        hold_end_s = plan.metadata.get("warp_hold_end_s")
+        if hold_end_s is None:
+            hold_end_s = compute_drums_bass_silence_time_s(plan.automations, plan.duration_s)
+        wm = PiecewiseWarpMap(plan.duration_s, warp_ratio_b, float(hold_end_s))
+        sr = song_a.sample_rate
+        b_src_win_s = wm.source_frames_consumed(sr) / sr
+        remaining_tail_s = max(0.0, song_b.duration_s - (cue_s + b_src_win_s))
+        return max(song_a.duration_s, plan.start_time_s + plan.duration_s + remaining_tail_s)
+    remaining_b = max(0.0, song_b.duration_s - cue_s)
     return max(song_a.duration_s, plan.start_time_s + remaining_b)
 
 
@@ -984,11 +996,26 @@ def render_plan(
     if stems_b is not None:
         b_max_frames = max(b_max_frames, *(buf.frames for buf in stems_b.stems.values()))
 
-    remaining_b_frames = max(0, b_max_frames - cue_start_frames)
-    total_frames = max(
-        song_a.frames,
-        int(round(plan.start_time_s * sample_rate)) + remaining_b_frames,
+    b_src_win_frames = int(round(plan.duration_s * sample_rate))
+    warp_ratio_b_init = float(plan.metadata.get("warp_ratio_b", 1.0) or 1.0)
+    enable_tempo_lock_init = bool(
+        (plan.metadata.get("dcp_features") or {}).get("enable_tempo_lock", getattr(cfg.dcp_features, "enable_tempo_lock", True))
+        if isinstance(plan.metadata.get("dcp_features"), dict)
+        else getattr(cfg.dcp_features, "enable_tempo_lock", True)
     )
+    if enable_tempo_lock_init and abs(warp_ratio_b_init - 1.0) > 0.005 and b_src_win_frames > 0:
+        from ..transitions.warp_map import PiecewiseWarpMap, compute_drums_bass_silence_time_s
+
+        hold_end_init = plan.metadata.get("warp_hold_end_s")
+        if hold_end_init is None:
+            hold_end_init = compute_drums_bass_silence_time_s(plan.automations, plan.duration_s)
+        wm_init = PiecewiseWarpMap(plan.duration_s, warp_ratio_b_init, float(hold_end_init))
+        b_src_win_frames = wm_init.source_frames_consumed(sample_rate)
+    b_tail_start_init = cue_start_frames + b_src_win_frames
+    remaining_b_tail = max(0, b_max_frames - b_tail_start_init)
+    win_s_init = int(round(plan.start_time_s * sample_rate))
+    win_e_init = int(round((plan.start_time_s + plan.duration_s) * sample_rate))
+    total_frames = max(song_a.frames, win_e_init + remaining_b_tail)
     output = np.zeros((song_a.channels, total_frames), dtype=np.float64)
     notes: list[str] = []
 
